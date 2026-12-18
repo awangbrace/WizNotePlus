@@ -558,7 +558,7 @@ if(UNIX)
         set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS "-F /System/Library/Frameworks")
 
         # qmake will do this automatically
-        set_target_properties(${PROJECT_NAME} PROPERTIES COMPILE_FLAGS "-mmacosx-version-min=10.7")
+        set_target_properties(${PROJECT_NAME} PROPERTIES COMPILE_FLAGS "-mmacosx-version-min=10.13")
 
         # suppress cmake warnning when link library is not a target, refer to cmp0016 for detailed info.
         #cmake_policy(SET CMP0016 OLD)

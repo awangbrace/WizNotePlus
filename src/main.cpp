@@ -1,4 +1,4 @@
-﻿#include <QtGlobal>
+#include <QtGlobal>
 #include <QApplication>
 #include <QTreeWidget>
 #include <QMessageBox>
@@ -10,6 +10,8 @@
 #include <QSettings>
 #include <QDesktopServices>
 #include <QSslConfiguration>
+#include <QSslCertificate>
+#include <QFileInfo>
 #include <QNetworkProxy>
 #include <QtWebEngine>
 #include <QStyleFactory>
@@ -38,6 +40,7 @@
 #include "sync/WizToken.h"
 #include "sync/WizApiEntry.h"
 #include "sync/WizAvatarHost.h"
+#include "WizPrivateCa.h"
 #include "WizThumbCache.h"
 #include "WizMainWindow.h"
 #include "WizLoginDialog.h"
@@ -177,6 +180,23 @@ int mainCore(int argc, char *argv[])
     conf.setPeerVerifyMode(QSslSocket::VerifyNone);
     QSslConfiguration::setDefaultConfiguration(conf);
 #endif
+
+    // Trust the self-signed certificate of the self-hosted server on every
+    // platform. Without this Linux/Windows reject the TLS handshake and the
+    // client silently falls back to the official cloud endpoints.
+    // The embedded certificate can be rotated without rebuilding by placing
+    // the new PEM file at ~/.wiznote/private-ca.pem.
+    {
+        QSslConfiguration sslConf = QSslConfiguration::defaultConfiguration();
+        QList<QSslCertificate> extraCerts =
+            QSslCertificate::fromData(QByteArray(WIZ_PRIVATE_SERVER_CA_PEM));
+        const QString userCaPath = QDir(QDir::homePath()).filePath(".wiznote/private-ca.pem");
+        if (QFileInfo::exists(userCaPath))
+            extraCerts.append(QSslCertificate::fromPath(userCaPath));
+        if (!extraCerts.isEmpty())
+            sslConf.addCaCertificates(extraCerts);
+        QSslConfiguration::setDefaultConfiguration(sslConf);
+    }
 
     // 获取默认用户设置
     //-------------------------------------------------------------------
@@ -399,4 +419,3 @@ int main(int argc, char *argv[])
 
     return ret;
 }
-

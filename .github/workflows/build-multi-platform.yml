@@ -1,0 +1,276 @@
+name: Build multi-platform packages
+
+on:
+  push:
+    branches:
+      - fix/private-tls-multi-platform
+  workflow_dispatch:
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config git curl wget file patchelf \
+            desktop-file-utils squashfs-tools xvfb x11-utils \
+            qt5-qmake qtbase5-dev qtbase5-dev-tools qtbase5-private-dev \
+            qtdeclarative5-dev qttools5-dev qttools5-dev-tools \
+            qtwebengine5-dev libqt5webenginewidgets5 \
+            libqt5svg5-dev libqt5websockets5-dev libqt5webchannel5-dev \
+            libqt5x11extras5-dev libgl1-mesa-dev libx11-dev \
+            libcrypto++-dev zlib1g-dev libssl-dev
+
+      - name: Configure and build
+        run: |
+          mkdir -p build
+          cp .ci/conanbuildinfo.cmake build/conanbuildinfo.cmake
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCONAN_INSTALL_MANUALLY=ON \
+            -DBUILD_TESTING=OFF \
+            -Dcryptopp_ROOT=/usr
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Package AppImage
+        run: |
+          set -x
+          mkdir -p AppDir/usr dist
+          cmake --install build --prefix "$PWD/AppDir/usr"
+
+          cp build/common/wiznote2.desktop AppDir/usr/share/applications/wiznote.desktop
+          sed -i 's#^Exec=.*#Exec=WizNotePlus#' AppDir/usr/share/applications/wiznote.desktop
+
+          QTDATA=$(qmake -query QT_INSTALL_DATA)
+          QTLIBEXEC=$(qmake -query QT_INSTALL_LIBEXECS)
+          echo "Qt data: $QTDATA, libexec: $QTLIBEXEC"
+          if [ -d "$QTDATA/resources" ]; then cp -a "$QTDATA/resources" AppDir/usr/; fi
+          if [ -d "$QTDATA/translations/qtwebengine_locales" ]; then
+            mkdir -p AppDir/usr/translations
+            cp -a "$QTDATA/translations/qtwebengine_locales" AppDir/usr/translations/
+          fi
+          if [ -f "$QTLIBEXEC/QtWebEngineProcess" ]; then
+            install -D -m755 "$QTLIBEXEC/QtWebEngineProcess" AppDir/usr/libexec/QtWebEngineProcess
+          fi
+
+          wget -q -O linuxdeployqt.AppImage \
+            https://github.com/probonopd/linuxdeployqt/releases/download/continuous/linuxdeployqt-continuous-x86_64.AppImage
+          chmod +x linuxdeployqt.AppImage
+          ./linuxdeployqt.AppImage --appimage-extract-and-run \
+            AppDir/usr/bin/WizNotePlus -qmake=/usr/bin/qmake \
+            -unsupported-allow-new-glibc -no-translations -verbose=1
+          if [ -f AppDir/usr/libexec/QtWebEngineProcess ]; then
+            ./linuxdeployqt.AppImage --appimage-extract-and-run \
+              AppDir/usr/libexec/QtWebEngineProcess -qmake=/usr/bin/qmake \
+              -unsupported-allow-new-glibc -no-translations -verbose=1 || true
+          fi
+
+          cp AppDir/usr/share/applications/wiznote.desktop AppDir/wiznote.desktop
+          cp AppDir/usr/share/icons/hicolor/256x256/apps/wiznote.png AppDir/wiznote.png
+          cat > AppDir/AppRun <<'APPRUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="$HERE/usr/lib:$HERE/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}"
+          export QTWEBENGINEPROCESS_PATH="${QTWEBENGINEPROCESS_PATH:-$HERE/usr/libexec/QtWebEngineProcess}"
+          export QTWEBENGINE_RESOURCES_PATH="${QTWEBENGINE_RESOURCES_PATH:-$HERE/usr/resources}"
+          export QTWEBENGINE_LOCALES_PATH="${QTWEBENGINE_LOCALES_PATH:-$HERE/usr/translations/qtwebengine_locales}"
+          exec "$HERE/usr/bin/WizNotePlus" "$@"
+          APPRUN
+          chmod +x AppDir/AppRun
+
+          wget -q -O appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run --no-appstream \
+            AppDir dist/WizNotePlus-linux-x86_64.AppImage
+          ls -lh dist
+
+      - name: Smoke test AppImage
+        run: |
+          timeout 25s xvfb-run -a env QTWEBENGINE_DISABLE_SANDBOX=1 QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --disable-dev-shm-usage --no-sandbox" \
+            dist/WizNotePlus-linux-x86_64.AppImage --appimage-extract-and-run > /tmp/smoke.log 2>&1 || true
+          tail -40 /tmp/smoke.log
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WizNotePlus-linux-x86_64
+          path: dist/WizNotePlus-linux-x86_64.AppImage
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "5.15.2"
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          modules: qtwebengine
+          cache: true
+
+      - name: Install vcpkg dependencies
+        shell: pwsh
+        run: |
+          $vcpkg = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
+          & "$vcpkg\vcpkg.exe" install cryptopp zlib --triplet x64-windows-static-md --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download OpenSSL 1.1.1w runtime
+        shell: pwsh
+        run: |
+          curl.exe -sSL -o "$env:RUNNER_TEMP\openssl.zip" "https://download.firedaemon.com/FireDaemon-OpenSSL/openssl-1.1.1w.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -Path "$env:RUNNER_TEMP\openssl.zip" -DestinationPath "$env:RUNNER_TEMP\openssl" -Force
+          Get-ChildItem -Recurse "$env:RUNNER_TEMP\openssl" -Filter "libssl*.dll" | Select-Object -ExpandProperty FullName
+
+      - name: Configure and build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          Copy-Item .ci\conanbuildinfo.cmake build\conanbuildinfo.cmake
+          $vcpkg = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
+          $vcpkgInstalled = "$vcpkg\installed\x64-windows-static-md"
+          $qtDir = "$env:QT_ROOT_DIR\lib\cmake\Qt5"
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCONAN_INSTALL_MANUALLY=ON `
+            -DBUILD_TESTING=OFF `
+            -DQt5_DIR="$qtDir" `
+            -DCMAKE_PREFIX_PATH="$vcpkgInstalled" `
+            -Dcryptopp_ROOT="$vcpkgInstalled"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage and deploy
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage, dist | Out-Null
+          cmake --install build --config Release --prefix "$PWD\stage"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = "$PWD\stage\bin\WizNotePlus.exe"
+          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $sslFiles = Get-ChildItem -Recurse "$env:RUNNER_TEMP\openssl" -Include "libssl-1_1-x64.dll","libcrypto-1_1-x64.dll"
+          foreach ($f in $sslFiles) {
+            Write-Host "Copy $($f.FullName)"
+            Copy-Item -Force $f.FullName "$PWD\stage\bin\"
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $crt = & $vswhere -latest -find "VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT\*.dll"
+            foreach ($f in $crt) {
+              if ($f -and (Test-Path $f)) { Copy-Item -Force $f "$PWD\stage\bin\" }
+            }
+          }
+
+          # Make sure Qt WebEngine support files are alongside the binary.
+          Get-ChildItem "$PWD\stage\bin" | Select-Object -ExpandProperty Name
+          Compress-Archive -Path "$PWD\stage\bin", "$PWD\stage\share" -DestinationPath "$PWD\dist\WizNotePlus-windows-x64.zip" -Force
+          Get-ChildItem dist
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WizNotePlus-windows-x64
+          path: dist/WizNotePlus-windows-x64.zip
+
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "5.15.2"
+          host: mac
+          target: desktop
+          arch: clang_64
+          modules: qtwebengine
+          cache: true
+
+      - name: Build static Crypto++
+        run: |
+          curl -L -o cryptopp.zip https://github.com/weidai11/cryptopp/archive/refs/tags/CRYPTOPP_8_9_0.zip
+          unzip -q cryptopp.zip
+          cd cryptopp-CRYPTOPP_8_9_0
+          make -j"$(sysctl -n hw.ncpu)" libcryptopp.a CXX=clang++ CXXFLAGS="-std=c++11 -O2 -fPIC -mmacosx-version-min=10.13"
+          mkdir -p "$RUNNER_TEMP/cryptopp/include/cryptopp" "$RUNNER_TEMP/cryptopp/lib"
+          cp *.h "$RUNNER_TEMP/cryptopp/include/cryptopp/"
+          cp libcryptopp.a "$RUNNER_TEMP/cryptopp/lib/"
+
+      - name: Configure and build
+        run: |
+          mkdir -p build
+          cp .ci/conanbuildinfo.cmake build/conanbuildinfo.cmake
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCONAN_INSTALL_MANUALLY=ON \
+            -DBUILD_TESTING=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13 \
+            -DQt5_DIR="$QT_ROOT_DIR/lib/cmake/Qt5" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/cryptopp" \
+            -Dcryptopp_ROOT="$RUNNER_TEMP/cryptopp"
+          cmake --build build --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Deploy and package
+        run: |
+          APP="build/bin/WizNotePlus.app"
+          "$QT_ROOT_DIR/bin/macdeployqt" "$APP" -always-overwrite -verbose=1
+          codesign --force --deep --sign - "$APP" || true
+          mkdir -p dist dmg
+          cp -R "$APP" dmg/WizNotePlus.app
+          ln -sf /Applications dmg/Applications
+          hdiutil create -volname WizNotePlus -srcfolder dmg -ov -format UDZO dist/WizNotePlus-macos-x86_64.dmg
+          ditto -c -k --keepParent "$APP" dist/WizNotePlus-macos-x86_64.zip
+          ls -lh dist
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WizNotePlus-macos-x86_64
+          path: |
+            dist/WizNotePlus-macos-x86_64.dmg
+            dist/WizNotePlus-macos-x86_64.zip

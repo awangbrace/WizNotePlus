@@ -1,9 +1,13 @@
-﻿#include "WizKMSync.h"
+#include "WizKMSync.h"
 
 #include <QDebug>
 #include <QApplication>
 #include <QUrl>
-#include <QTcpSocket>
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QNetworkReply>
+
+#include "share/WizEventLoop.h"
 
 #include "WizToken.h"
 
@@ -226,19 +230,20 @@ bool WizKMSyncThread::isOnline()
     if (server.isEmpty())
         return false;
 
-    QUrl serverUrl(server);
-    QTcpSocket sock;
-    sock.connectToHost(serverUrl.host(), serverUrl.port(80));
+    // Probe through QNetworkAccessManager instead of a raw QTcpSocket so the
+    // configured proxy, proxy exceptions (no_proxy), TLS settings and the
+    // embedded private-server CA are honoured. A raw TCP connect fails for
+    // users behind an HTTP proxy with "The proxy type is invalid for this
+    // operation", which used to skip every full sync silently.
+    QNetworkAccessManager netCtrl;
+    QNetworkRequest request{QUrl(server)};
+    QNetworkReply* reply = netCtrl.get(request);
+    WizAutoTimeOutEventLoop loop(reply);
+    loop.setTimeoutWaitSeconds(10);
+    loop.exec();
 
-    bool connected = sock.waitForConnected();
-    if (!connected)
-    {
-        sock.abort();
-        return false;
-    }
-    sock.close();
-
-    return true;
+    // Any valid HTTP response means the server is reachable, even a 4xx/5xx.
+    return reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid();
 }
 
 bool WizKMSyncThread::doSync()
