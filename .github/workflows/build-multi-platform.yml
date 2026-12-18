@@ -83,6 +83,9 @@ jobs:
 
           cp AppDir/usr/share/applications/wiznote.desktop AppDir/wiznote.desktop
           cp AppDir/usr/share/icons/hicolor/256x256/apps/wiznote.png AppDir/wiznote.png
+          # linuxdeployqt creates AppDir/AppRun as a symlink to the binary.
+          # Remove it first so we do not overwrite the real executable below.
+          rm -f AppDir/AppRun
           cat > AppDir/AppRun <<'APPRUN'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
@@ -93,6 +96,8 @@ jobs:
           exec "$HERE/usr/bin/WizNotePlus" "$@"
           APPRUN
           chmod +x AppDir/AppRun
+          file AppDir/usr/bin/WizNotePlus
+          file AppDir/AppRun
 
           wget -q -O appimagetool.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
@@ -103,9 +108,21 @@ jobs:
 
       - name: Smoke test AppImage
         run: |
+          set +e
           timeout 25s xvfb-run -a env QTWEBENGINE_DISABLE_SANDBOX=1 QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --disable-dev-shm-usage --no-sandbox" \
-            dist/WizNotePlus-linux-x86_64.AppImage --appimage-extract-and-run > /tmp/smoke.log 2>&1 || true
+            dist/WizNotePlus-linux-x86_64.AppImage --appimage-extract-and-run > /tmp/smoke.log 2>&1
+          rc=$?
+          set -e
           tail -40 /tmp/smoke.log
+          echo "smoke test exit code: $rc"
+          if [ "$rc" -ne 124 ] && [ "$rc" -ne 0 ]; then
+            echo "WizNotePlus exited unexpectedly: $rc"
+            exit 1
+          fi
+          if grep -qiE "not found|No such file|cannot open shared|failed to load|Could not load the Qt platform plugin|error while loading shared libraries" /tmp/smoke.log; then
+            echo "Smoke test found fatal startup errors"
+            exit 1
+          fi
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
