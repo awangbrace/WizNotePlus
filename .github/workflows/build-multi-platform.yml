@@ -169,6 +169,11 @@ jobs:
           Expand-Archive -Path "$env:RUNNER_TEMP\openssl.zip" -DestinationPath "$env:RUNNER_TEMP\openssl" -Force
           Get-ChildItem -Recurse "$env:RUNNER_TEMP\openssl" -Filter "libssl*.dll" | Select-Object -ExpandProperty FullName
 
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Configure and build
         shell: pwsh
         run: |
@@ -185,8 +190,7 @@ jobs:
             throw "zlib library not found in $vcpkgInstalled\lib"
           }
           Write-Host "Using zlib library: $($zlibLib.FullName)"
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_BUILD_TYPE=Release `
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCONAN_INSTALL_MANUALLY=ON `
             -DBUILD_TESTING=OFF `
             -DQt5_DIR="$qtDir" `
@@ -195,7 +199,7 @@ jobs:
             -DZLIB_LIBRARY="$($zlibLib.FullName)" `
             -DZLIB_INCLUDE_DIR="$vcpkgInstalled\include"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --config Release --parallel
+          cmake --build build --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage and deploy
