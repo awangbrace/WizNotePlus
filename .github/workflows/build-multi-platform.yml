@@ -157,7 +157,7 @@ jobs:
       - name: Install vcpkg dependencies
         shell: pwsh
         run: |
-          $vcpkg = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
+          $vcpkg = if (Test-Path 'C:\vcpkg\vcpkg.exe') { 'C:\vcpkg' } elseif ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
           & "$vcpkg\vcpkg.exe" install cryptopp zlib --triplet x64-windows-static-md --clean-after-build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -179,7 +179,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force build | Out-Null
           Copy-Item .ci\conanbuildinfo.cmake build\conanbuildinfo.cmake
-          $vcpkg = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
+          $vcpkg = if (Test-Path 'C:\vcpkg\vcpkg.exe') { 'C:\vcpkg' } elseif ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
           $vcpkgInstalled = "$vcpkg\installed\x64-windows-static-md"
           $qtDir = "$env:QT_ROOT_DIR\lib\cmake\Qt5"
           $zlibLib = Get-ChildItem "$vcpkgInstalled\lib\*.lib" |
