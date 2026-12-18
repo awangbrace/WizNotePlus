@@ -160,13 +160,23 @@ jobs:
           $vcpkg = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
           $vcpkgInstalled = "$vcpkg\installed\x64-windows-static-md"
           $qtDir = "$env:QT_ROOT_DIR\lib\cmake\Qt5"
+          $zlibLib = Get-ChildItem "$vcpkgInstalled\lib\*.lib" |
+            Where-Object { $_.Name -notmatch "crypt" } |
+            Select-Object -First 1
+          if (-not $zlibLib) {
+            Get-ChildItem "$vcpkgInstalled\lib" | Out-String | Write-Host
+            throw "zlib library not found in $vcpkgInstalled\lib"
+          }
+          Write-Host "Using zlib library: $($zlibLib.FullName)"
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DCONAN_INSTALL_MANUALLY=ON `
             -DBUILD_TESTING=OFF `
             -DQt5_DIR="$qtDir" `
             -DCMAKE_PREFIX_PATH="$vcpkgInstalled" `
-            -Dcryptopp_ROOT="$vcpkgInstalled"
+            -Dcryptopp_ROOT="$vcpkgInstalled" `
+            -DZLIB_LIBRARY="$($zlibLib.FullName)" `
+            -DZLIB_INCLUDE_DIR="$vcpkgInstalled\include"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config Release --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
