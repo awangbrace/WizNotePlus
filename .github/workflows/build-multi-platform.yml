@@ -69,17 +69,8 @@ jobs:
             install -D -m755 "$QTLIBEXEC/QtWebEngineProcess" AppDir/usr/libexec/QtWebEngineProcess
           fi
 
-          wget -q -O linuxdeployqt.AppImage \
-            https://github.com/probonopd/linuxdeployqt/releases/download/continuous/linuxdeployqt-continuous-x86_64.AppImage
-          chmod +x linuxdeployqt.AppImage
-          ./linuxdeployqt.AppImage --appimage-extract-and-run \
-            AppDir/usr/bin/WizNotePlus -qmake=/usr/bin/qmake \
-            -unsupported-allow-new-glibc -no-translations -verbose=1
-          if [ -f AppDir/usr/libexec/QtWebEngineProcess ]; then
-            ./linuxdeployqt.AppImage --appimage-extract-and-run \
-              AppDir/usr/libexec/QtWebEngineProcess -qmake=/usr/bin/qmake \
-              -unsupported-allow-new-glibc -no-translations -verbose=1 || true
-          fi
+          chmod +x .ci/bundle-linux-appdir.sh
+          .ci/bundle-linux-appdir.sh "$PWD/AppDir"
 
           cp AppDir/usr/share/applications/wiznote.desktop AppDir/wiznote.desktop
           cp AppDir/usr/share/icons/hicolor/256x256/apps/wiznote.png AppDir/wiznote.png
