@@ -82,8 +82,6 @@ jobs:
           HERE="$(dirname "$(readlink -f "$0")")"
           export LD_LIBRARY_PATH="$HERE/usr/lib:$HERE/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}"
           export QTWEBENGINEPROCESS_PATH="${QTWEBENGINEPROCESS_PATH:-$HERE/usr/libexec/QtWebEngineProcess}"
-          export QTWEBENGINE_RESOURCES_PATH="${QTWEBENGINE_RESOURCES_PATH:-$HERE/usr/resources}"
-          export QTWEBENGINE_LOCALES_PATH="${QTWEBENGINE_LOCALES_PATH:-$HERE/usr/translations/qtwebengine_locales}"
           exec "$HERE/usr/bin/WizNotePlus" "$@"
           APPRUN
           chmod +x AppDir/AppRun

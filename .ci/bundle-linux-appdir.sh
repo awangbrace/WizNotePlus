@@ -85,16 +85,37 @@ while :; do
   if [ "$round" -ge 10 ]; then echo "bundle: too many dependency rounds" >&2; exit 1; fi
 done
 
-# Qt configuration: paths relative to usr/bin/qt.conf -> Prefix = usr/.
-cat > "$BIN_DIR/qt.conf" <<'QTCONF'
+# Qt configuration. Qt resolves these relative to the qt.conf's own directory
+# (the app dir): usr/bin/qt.conf Prefix=.. -> usr/, Data=. -> usr/resources.
+# QtWebEngineProcess lives in usr/libexec and needs its own qt.conf so it also
+# resolves resources and locales inside the AppDir.
+cap_qr_tmp="$(mktemp)"
+cat > "$cap_qr_tmp" <<'QTCONF'
 [Paths]
 Prefix=..
+Data=.
+Libraries=lib
+LibraryExecutables=libexec
 Plugins=plugins
 Translations=translations
-LibraryExecutables=libexec
-Resources=resources
-Qml2Imports=qml
 QTCONF
+cp "$cap_qr_tmp" "$BIN_DIR/qt.conf"
+mkdir -p "$APPDIR/usr/libexec"
+cp "$cap_qr_tmp" "$APPDIR/usr/libexec/qt.conf"
+rm -f "$cap_qr_tmp"
+
+# QtWebEngine resolves resources via QLibraryInfo::DataPath + "/resources" and
+# locales via TranslationsPath + "/qtwebengine_locales". Fail loudly if they
+# are missing, because the application would start with a broken WebEngine.
+for required in \
+  "$APPDIR/usr/resources/qtwebengine_resources.pak" \
+  "$APPDIR/usr/translations/qtwebengine_locales" \
+  "$APPDIR/usr/libexec/QtWebEngineProcess"; do
+  if [ ! -e "$required" ]; then
+    echo "ERROR: missing bundled QtWebEngine file: $required" >&2
+    exit 1
+  fi
+done
 
 # Ensure the critical Qt runtime is actually present.
 for f in libQt5Core.so.5 libQt5Gui.so.5 libQt5Widgets.so.5 libQt5Network.so.5 libQt5Sql.so.5; do
