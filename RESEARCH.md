@@ -1,6 +1,6 @@
 # 自建服务器与多平台打包说明
 
-本分支 `fix/private-tls-multi-platform` 基于 WizNotePlus 2.12.0
+本仓库 `main` 分支基于 WizNotePlus 2.12.0
 （`3cae06f`），包含自建（私有）服务器 TLS 修复与 Linux / Windows / macOS
 三平台 CI 打包。上游项目见 <https://github.com/altairwei/WizNotePlus>。
 
@@ -34,7 +34,7 @@ TLS 握手失败，客户端随后静默回退到官方 `https://as.wiz.cn`，�
 
 ## 2. 三平台 CI 打包
 
-工作流：`.github/workflows/build-multi-platform.yml`（push 到本分支或手动
+工作流：`.github/workflows/build-multi-platform.yml`（push 到 `main` 或手动
 `workflow_dispatch`），job 为 `linux`（ubuntu-22.04）、`windows`
 （windows-2022）、`macos`（macos-15-intel），产物通过
 `actions/upload-artifact` 上传：

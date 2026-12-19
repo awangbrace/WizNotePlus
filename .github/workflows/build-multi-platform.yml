@@ -3,6 +3,7 @@ name: Build multi-platform packages
 on:
   push:
     branches:
+      - main
       - fix/private-tls-multi-platform
   workflow_dispatch:
 
