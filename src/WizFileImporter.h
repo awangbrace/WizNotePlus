@@ -1,4 +1,4 @@
-﻿#ifndef WIZFILEREADER_H
+#ifndef WIZFILEREADER_H
 #define WIZFILEREADER_H
 
 #include "database/WizDatabaseManager.h"
@@ -20,6 +20,7 @@ public:
     static QString loadHtmlFileToHtml(const QString& strFileName, const char *encoding);
     QString loadTextFileToHtml(const QString& strFileName);
     static QString loadTextFileToHtml(const QString& strFileName, const char *encoding);
+    QString loadMarkdownFileToHtml(const QString& strFileName);
     QString loadImageFileToHtml(const QString& strFileName);
 
 signals:
@@ -29,6 +30,8 @@ signals:
 
 private:
     bool importFile(const QString& strFile, const QString& strKbGUID, const QString& strLocation, const WIZTAGDATA& tag);
+    QString loadMarkdownFileToHtml(const QString& strFileName, const QString& strResourceFolder,
+                                   bool* ok = nullptr);
 
 private:
     WizDatabaseManager& m_dbMgr;

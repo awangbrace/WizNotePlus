@@ -3182,21 +3182,11 @@ bool WizIsChineseLanguage(const QString& local)
 
 bool WizIsMarkdownNote(const WIZDOCUMENTDATA& doc)
 {
-    if (doc.strType == "lite/markdown")
-        return true;
-
-    if (doc.strTitle.indexOf(".md") == -1 && doc.strTitle.indexOf(".mj") == -1)
+    if (doc.strType == "outline")
         return false;
 
-    int nPointPos = doc.strTitle.length() - 3;
-    if (doc.strTitle.lastIndexOf(".md") == nPointPos || doc.strTitle.lastIndexOf(".mj") == nPointPos)
-        return true;
-
-    if (doc.strTitle.indexOf(".md ") != -1 || doc.strTitle.indexOf(".md@") != -1 ||
-            doc.strTitle.indexOf(".mj ") != -1|| doc.strTitle.indexOf(".mj@") != -1)
-        return true;
-
-    return false;
+    const QString noteType = WizGetNoteType(doc);
+    return noteType == "markdown" || noteType == "mathjax";
 }
 
 QString WizGetNoteType(const WIZDOCUMENTDATA& doc)
@@ -3209,18 +3199,18 @@ QString WizGetNoteType(const WIZDOCUMENTDATA& doc)
         return "markdown";
     }
 
-    QString title = doc.strTitle;
-    if (title.endsWith(".md"))
+    const QString title = doc.strTitle.toLower();
+    if (title.endsWith(".md") || title.endsWith(".markdown"))
         return "markdown";
     if (title.endsWith(".mj"))
         return "mathjax";
 
-    if (title.indexOf(".md@") != -1)
+    if (title.indexOf(".md@") != -1 || title.indexOf(".markdown@") != -1)
         return "markdown";
     if (title.indexOf(".mj@") != -1)
         return "mathjax";
 
-    if (title.indexOf(".md ") != -1)
+    if (title.indexOf(".md ") != -1 || title.indexOf(".markdown ") != -1)
         return "markdown";
     if (title.indexOf(".mj ") != -1)
         return "mathjax";

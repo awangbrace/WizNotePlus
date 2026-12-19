@@ -15,6 +15,7 @@
 #include "database/WizDatabaseManager.h"
 #include "database/WizDatabase.h"
 #include "WizFileImporter.h"
+#include "WizFileExporter.h"
 #include "WizMainWindow.h"
 
 ExternalEditorLauncher::ExternalEditorLauncher(WizExplorerApp &app, QObject *parent)
@@ -94,11 +95,17 @@ void ExternalEditorLauncher::handleViewNoteInExternalEditorRequest(
                     if (editorData.TextEditor == 2) {
                         QString cacheFileName = makeValidCacheFileName(noteData.strTitle, noteTempDir);
 
-                        // get pure text
-                        QTextDocument doc;
-                        doc.setHtml(strHtml);
-                        QString strText = doc.toPlainText();
-                        strText.replace("&nbsp", " ");
+                        // Keep Markdown structure (images, links, tables,
+                        // code blocks) instead of flattening to plain text.
+                        QString strText;
+                        if (WizIsMarkdownNote(noteData)) {
+                            strText = WizFileExporter::htmlToMarkdown(strHtml);
+                        } else {
+                            QTextDocument doc;
+                            doc.setHtml(strHtml);
+                            strText = doc.toPlainText();
+                            strText.replace("&nbsp", " ");
+                        }
 
                         // Write to cache file
                         if(WizSaveUnicodeTextToUtf8File(cacheFileName, strText, false))

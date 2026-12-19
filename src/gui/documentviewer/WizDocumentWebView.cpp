@@ -23,7 +23,10 @@
 #include <QFileSystemWatcher>
 #include <QCommandLineParser>
 #include <QTimer>
+#include <QEventLoop>
 #include <QTextDocument>
+#include <QPointer>
+#include <cctype>
 
 #include <QApplication>
 #include <QUndoStack>
@@ -69,6 +72,7 @@
 #include "WizMainWindow.h"
 #include "WizDocumentTransitionView.h"
 #include "WizFileImporter.h"
+#include "WizFileExporter.h"
 
 #include "html/WizHtmlReader.h"
 #include "api/ApiWizHtmlEditorApp.h"
@@ -568,14 +572,64 @@ void WizDocumentWebView::tryResetTitle()
         return;
 
     //
-    page()->toPlainText([=](const QString& text){
-        QString strTitle = WizStr2Title(text.left(128));
+    QPointer<WizDocumentWebView> self(this);
+    page()->toPlainText([self](const QString& text){
+        if (!self)
+            return;
+        WizDocumentView* documentView = self->view();
+        if (!documentView)
+            return;
+        const WIZDOCUMENTDATA doc = documentView->note();
+        const QString noteType = WizGetNoteType(doc);
+        const bool isMarkdown = WizIsMarkdownNote(doc);
+        const QStringList markdownSuffixes = {"markdown", "md", "mj"};
+        auto findMarkdownSuffix = [&markdownSuffixes](const QString& title) -> QString {
+            const QString lowerTitle = title.toLower();
+            for (const QString& suffix : markdownSuffixes) {
+                if (lowerTitle.endsWith("." + suffix))
+                    return title.right(suffix.length() + 1);
+            }
+            return QString();
+        };
+
+        QString titleSource = text.left(128);
+        if (isMarkdown) {
+            int pos = 0;
+            while (pos < titleSource.size() && titleSource.at(pos).isSpace())
+                ++pos;
+            int hashes = 0;
+            while (pos + hashes < titleSource.size() && titleSource.at(pos + hashes) == '#' && hashes < 6)
+                ++hashes;
+            if (hashes > 0 && pos + hashes < titleSource.size() && titleSource.at(pos + hashes).isSpace()) {
+                pos += hashes;
+                while (pos < titleSource.size() && titleSource.at(pos) != '\n'
+                       && titleSource.at(pos) != '\r' && titleSource.at(pos).isSpace())
+                    ++pos;
+                titleSource.remove(0, pos);
+                if (!titleSource.contains('\n') && !titleSource.contains('\r'))
+                    titleSource += '\n';
+            }
+        }
+
+        QString strTitle = WizStr2Title(titleSource);
         if (strTitle.isEmpty())
             return;
 
-        view()->resetTitle(strTitle);
+        QString suffix = findMarkdownSuffix(doc.strTitle);
+        if (isMarkdown) {
+            if (suffix.isEmpty())
+                suffix = noteType == "mathjax" ? QStringLiteral(".mj") : QStringLiteral(".md");
+            if (findMarkdownSuffix(strTitle).isEmpty())
+                strTitle += suffix;
+        } else if (!suffix.isEmpty() && !strTitle.endsWith(suffix, Qt::CaseInsensitive)) {
+            // Keep the original title suffix even when the note is not a
+            // Markdown-typed note (for example an outline note titled *.md).
+            strTitle += suffix;
+        }
+
+        documentView->resetTitle(strTitle);
         //
-        m_bNewNoteTitleInited = true;
+        self->m_bNewNoteTitleInited = true;
     });
 }
 
@@ -2250,6 +2304,394 @@ void WizDocumentWebView::saveAsPDF()
     page()->printToPdf(strFileName, layout);
 }
 
+namespace {
+
+void reportExportFailure(QWidget* parent, const QString& strMessage)
+{
+    TOLOG(strMessage);
+    if (parent)
+        WizMessageBox::warning(parent, QObject::tr("Error"), strMessage);
+}
+
+struct ExportFailureReporter
+{
+    QPointer<WizDocumentWebView> web;
+    std::shared_ptr<bool> reported = std::make_shared<bool>(false);
+
+    void report(const QString& strMessage)
+    {
+        if (*reported)
+            return;
+        *reported = true;
+        reportExportFailure(web.data(), strMessage);
+    }
+};
+
+bool isExportNoteActive(const QPointer<WizDocumentWebView>& web, const QString& strGUID)
+{
+    if (!web)
+        return false;
+    WizDocumentView* documentView = web->view();
+    return documentView && documentView->note().strGUID == strGUID;
+}
+
+// Export into a temporary sibling directory of the destination. The
+// destination is only modified after the whole export has been produced.
+bool prepareExportStage(const QString& strFinalFileName, QString& strStageDir, QString& strStageFileName)
+{
+    const QFileInfo info(strFinalFileName);
+    if (info.fileName().isEmpty() || info.absolutePath().isEmpty())
+        return false;
+    strStageDir = info.absolutePath() + "/.wiz-export-" + ::WizGenGUIDLowerCaseLetterOnly() + "/";
+    if (!QDir().mkpath(strStageDir))
+    {
+        strStageDir.clear();
+        strStageFileName.clear();
+        return false;
+    }
+    strStageFileName = strStageDir + info.fileName();
+    return true;
+}
+
+QString stageBackupDir(const QString& strStageDir)
+{
+    QString strRoot = strStageDir;
+    if (strRoot.endsWith('/'))
+        strRoot.chop(1);
+    return strRoot + ".bak/";
+}
+
+bool restoreBackupFolder(const QString& strBackupDir, const QString& strFinalFolder)
+{
+    return QDir().rename(strBackupDir + "resources", strFinalFolder);
+}
+
+// Move the staged resource folder and HTML/Markdown file to their final
+// locations. Existing files are kept in a backup until the whole commit has
+// succeeded, so a failed commit does not destroy the previous export.
+bool commitExportStage(const QString& strStageDir, const QString& strStageFileName,
+                       const QString& strFinalFileName, const QString& strResFolder,
+                       QString* pErrorMessage)
+{
+    const QFileInfo finalInfo(strFinalFileName);
+    const QString strFinalDir = finalInfo.absolutePath() + "/";
+    const QString strBackupDir = stageBackupDir(strStageDir);
+    if (!QDir().mkpath(strBackupDir))
+    {
+        if (pErrorMessage)
+            *pErrorMessage = QString("export: can't create backup folder %1").arg(strBackupDir);
+        return false;
+    }
+    bool bMovedOldResources = false;
+    bool bMovedNewResources = false;
+    bool bMovedOldFile = false;
+    auto cleanBackup = [&]() { QDir(strBackupDir).removeRecursively(); };
+    auto rollback = [&]() {
+        if (bMovedOldFile)
+            QFile::rename(strBackupDir + "file", strFinalFileName);
+        if (bMovedNewResources)
+            QDir(strFinalDir + strResFolder).removeRecursively();
+        if (bMovedOldResources)
+            restoreBackupFolder(strBackupDir, strFinalDir + strResFolder);
+        cleanBackup();
+    };
+    if (!strResFolder.isEmpty())
+    {
+        const QString strStageFolder = strStageDir + strResFolder;
+        if (QDir(strStageFolder).exists())
+        {
+            const QString strFinalFolder = strFinalDir + strResFolder;
+            if (QDir(strFinalFolder).exists())
+            {
+                if (!QDir().rename(strFinalFolder, strBackupDir + "resources"))
+                {
+                    cleanBackup();
+                    if (pErrorMessage)
+                        *pErrorMessage = QString("export: can't backup resource folder %1").arg(strFinalFolder);
+                    return false;
+                }
+                bMovedOldResources = true;
+            }
+            if (!QDir().rename(strStageFolder, strFinalFolder))
+            {
+                rollback();
+                if (pErrorMessage)
+                    *pErrorMessage = QString("export: can't move resource folder to %1").arg(strFinalFolder);
+                return false;
+            }
+            bMovedNewResources = true;
+        }
+    }
+    if (QFile::exists(strFinalFileName))
+    {
+        if (!QFile::rename(strFinalFileName, strBackupDir + "file"))
+        {
+            rollback();
+            if (pErrorMessage)
+                *pErrorMessage = QString("export: can't backup existing file %1").arg(strFinalFileName);
+            return false;
+        }
+        bMovedOldFile = true;
+    }
+    if (!QFile::rename(strStageFileName, strFinalFileName))
+    {
+        rollback();
+        if (pErrorMessage)
+            *pErrorMessage = QString("export: can't move exported file to %1").arg(strFinalFileName);
+        return false;
+    }
+    cleanBackup();
+    return true;
+}
+
+bool replaceFileWithStaged(const QString& strStageFileName, const QString& strFinalFileName)
+{
+    const bool bExists = QFile::exists(strFinalFileName);
+    const QString strBackupFileName = strFinalFileName + ".wiz-export-old-" + ::WizGenGUIDLowerCaseLetterOnly();
+    if (bExists && !QFile::rename(strFinalFileName, strBackupFileName))
+        return false;
+    if (!QFile::rename(strStageFileName, strFinalFileName))
+    {
+        if (bExists)
+            QFile::rename(strBackupFileName, strFinalFileName);
+        return false;
+    }
+    if (bExists)
+        QFile::remove(strBackupFileName);
+    return true;
+}
+
+// WizDatabase::exportToHtmlFile(names the resource folder with the
+// HTML-escaped file title, while the exported HTML references it as the raw
+// title (HTML attributes are decoded by the browser). Rename the folder so
+// that the on-disk name matches the references used by the exported HTML and
+// Markdown. Return the folder name that actually exists on disk.
+QString normalizeExportedResourceFolder(const QString& strExportedHtmlFileName)
+{
+    const QString strExportedPath = Utils::WizMisc::extractFilePath(strExportedHtmlFileName);
+    const QString strFileTitle = Utils::WizMisc::extractFileTitle(strExportedHtmlFileName);
+    const QString strRawFolder = strFileTitle + "_files";
+    const QString strEscapedFolder = strFileTitle.toHtmlEscaped() + "_files";
+    if (strRawFolder == strEscapedFolder)
+        return strRawFolder;
+    QDir dir(strExportedPath);
+    const bool bRawExists = dir.exists(strRawFolder);
+    const bool bEscapedExists = dir.exists(strEscapedFolder);
+    if (!bEscapedExists)
+        return strRawFolder;
+    if (bRawExists)
+    {
+        if (!QDir(dir.filePath(strRawFolder)).removeRecursively())
+        {
+            TOLOG(QString("export: failed to remove stale resource folder %1").arg(strRawFolder));
+            return strEscapedFolder;
+        }
+    }
+    if (!dir.rename(strEscapedFolder, strRawFolder))
+    {
+        TOLOG(QString("export: failed to rename resource folder %1 to %2")
+              .arg(strEscapedFolder, strRawFolder));
+        return dir.exists(strEscapedFolder) ? strEscapedFolder : strRawFolder;
+    }
+    return strRawFolder;
+}
+
+QString markdownResourceFolderUrl(const QString& strFolder)
+{
+    static const char hexDigits[] = "0123456789ABCDEF";
+    const QByteArray utf8 = strFolder.toUtf8();
+    QString strEncoded;
+    for (int i = 0; i < utf8.size(); ++i)
+    {
+        const unsigned char ch = static_cast<unsigned char>(utf8.at(i));
+        // Keep '&' literal when it is part of the folder name (e.g. A&B_files):
+        // Markdown stores the destination literally, so HTML-escaping it would
+        // point at a non-existent folder. It is still encoded when it could be
+        // read as an HTML character reference.
+        if (ch == '&')
+        {
+            bool bEntityLike = false;
+            const int nLen = utf8.size();
+            if (i + 1 < nLen)
+            {
+                if (utf8.at(i + 1) == '#')
+                    bEntityLike = true;
+                else
+                {
+                    int j = i + 1;
+                    while (j < nLen && (std::isalnum(static_cast<unsigned char>(utf8.at(j))) || utf8.at(j) == '_'))
+                        ++j;
+                    if (j > i + 1 && j < nLen && utf8.at(j) == ';')
+                        bEntityLike = true;
+                }
+            }
+            if (!bEntityLike)
+            {
+                strEncoded += QChar('&');
+                continue;
+            }
+        }
+        const bool bUnreserved =
+                (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' ||
+                ch == '_' || ch == '~' || ch == '/';
+        if (bUnreserved)
+            strEncoded += QChar(ch);
+        else
+        {
+            strEncoded += QChar('%');
+            strEncoded += QChar(hexDigits[ch >> 4]);
+            strEncoded += QChar(hexDigits[ch & 0x0F]);
+        }
+    }
+    return strEncoded;
+}
+
+void replaceLiteralForward(QString& strText, const QString& strNeedle, const QString& strReplacement)
+{
+    if (strNeedle.isEmpty())
+        return;
+    int nPos = 0;
+    while ((nPos = strText.indexOf(strNeedle, nPos)) != -1)
+    {
+        strText.replace(nPos, strNeedle.length(), strReplacement);
+        nPos += strReplacement.length();
+    }
+}
+
+QString rewriteExportedHtmlFolderRef(const QString& strHtml, const QString& strFileTitle,
+                                     const QString& strActualResFolder)
+{
+    const QString strExportedRef = strFileTitle.toHtmlEscaped() + "_files/";
+    const QString strActualRef = strActualResFolder.toHtmlEscaped() + "/";
+    if (strExportedRef == strActualRef)
+        return strHtml;
+    QString strRet = strHtml;
+    replaceLiteralForward(strRet, strExportedRef, strActualRef);
+    return strRet;
+}
+
+QString rewriteReaderHtmlIndexFiles(const QString& strHtml, const QString& strActualResFolder)
+{
+    QString strRet = strHtml;
+    replaceLiteralForward(strRet, QStringLiteral("index_files/"),
+                           strActualResFolder.toHtmlEscaped() + "/");
+    return strRet;
+}
+
+QString markdownSourceWithResources(const QString& strSource, const QString& strResFolder)
+{
+    QString strRet = strSource;
+    replaceLiteralForward(strRet, QStringLiteral("index_files/"),
+                           markdownResourceFolderUrl(strResFolder) + "/");
+    return strRet;
+}
+
+// Read index.html from the copy stored in the database, so the export uses
+// the saved note content instead of the current web view state.
+QString readSavedNoteHtml(WizDatabase* db, const WIZDOCUMENTDATA& doc)
+{
+    if (!db)
+        return QString();
+    const QString strTempFolder = Utils::WizPathResolve::tempPath()
+            + "md-export-" + ::WizGenGUIDLowerCaseLetterOnly() + "/";
+    ::WizEnsurePathExists(strTempFolder);
+    QString strHtml;
+    if (db->extractZiwFileToFolder(doc, strTempFolder))
+    {
+        ::WizLoadUnicodeTextFromFile(strTempFolder + "index.html", strHtml);
+    }
+    QDir(strTempFolder).removeRecursively();
+    return strHtml;
+}
+
+bool waitForDocumentSaved(const QPointer<WizDocumentView>& documentView, const QString& strGUID, int nTimeoutMs)
+{
+    if (!documentView)
+        return false;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    bool bSaved = false;
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QMetaObject::Connection conn = QObject::connect(documentView.data(), &WizDocumentView::documentSaved,
+        &loop, [&](const QString& strDocumentGuid, WizDocumentView* pView) {
+            if (pView == documentView.data() && strDocumentGuid == strGUID)
+            {
+                bSaved = true;
+                loop.quit();
+            }
+        });
+    QObject::connect(documentView.data(), &QObject::destroyed, &loop, [&]() { loop.quit(); });
+    timer.start(nTimeoutMs);
+    loop.exec();
+    if (documentView)
+        QObject::disconnect(conn);
+    return bSaved;
+}
+
+// In editing mode the save request is handled asynchronously by the document
+// saver thread. Flush the note to the database first and continue the export
+// only after the save completes, so resources pasted right before exporting
+// are included. Export still proceeds if the save fails or times out.
+void flushNoteBeforeExport(const QPointer<WizDocumentWebView>& webPtr,
+                           const QPointer<WizDatabase>& dbPtr,
+                           const WIZDOCUMENTDATA& doc,
+                           std::function<void(const WIZDOCUMENTDATA&)> callback)
+{
+    if (!webPtr || !dbPtr || !webPtr->isEditing())
+    {
+        callback(doc);
+        return;
+    }
+    QPointer<WizDocumentView> documentView = webPtr->view();
+    if (!documentView)
+    {
+        callback(doc);
+        return;
+    }
+    const QString strGUID = doc.strGUID;
+    std::shared_ptr<bool> saveRequested = std::make_shared<bool>(false);
+    QMetaObject::Connection conn = QObject::connect(webPtr.data(), &WizDocumentWebView::saveDocumentRequested,
+        webPtr.data(), [saveRequested](const WIZDOCUMENTDATA&, const QString&, const QString&, int, bool) {
+            *saveRequested = true;
+        });
+    webPtr->trySaveDocument(doc, false, [=](const QVariant& vRet) {
+        if (webPtr)
+            QObject::disconnect(conn);
+        if (!vRet.toBool() && webPtr)
+            TOLOG(QString("export: saving note before export failed, guid=%1").arg(strGUID));
+        if (*saveRequested && documentView)
+        {
+            if (!waitForDocumentSaved(documentView, strGUID, 15000))
+                TOLOG(QString("export: timeout waiting for note saved, guid=%1").arg(strGUID));
+        }
+        WIZDOCUMENTDATA savedDoc = doc;
+        if (dbPtr)
+            dbPtr->documentFromGuid(strGUID, savedDoc);
+        callback(savedDoc);
+    });
+}
+
+QString markdownSourceForExport(const QVariant& vModified,
+                                const QPointer<WizDocumentWebView>& web,
+                                const QPointer<WizDatabase>& db,
+                                const WIZDOCUMENTDATA& doc)
+{
+    QString source;
+    if (isExportNoteActive(web, doc.strGUID))
+        source = vModified.toString();
+    if (source.trimmed().isEmpty() && db)
+    {
+        const QString strHtml = readSavedNoteHtml(db.data(), doc);
+        if (!strHtml.isEmpty())
+            source = WizFileExporter::htmlToMarkdown(strHtml);
+    }
+    return source;
+}
+
+} // namespace
+
 void WizDocumentWebView::saveAsMarkdown()
 {
     // prepare file and dir
@@ -2261,6 +2703,9 @@ void WizDocumentWebView::saveAsMarkdown()
     QString strIndexFileName = QFileDialog::getSaveFileName(this, QString(),
                                                        strInitFileName,
                                                        tr("Markdown Files (*.md)"));
+    if (strIndexFileName.isEmpty())
+        return;
+    strInitPath = Utils::WizMisc::extractFilePath(strIndexFileName);
     saveAsMarkdown(strIndexFileName);
 }
 
@@ -2269,50 +2714,140 @@ void WizDocumentWebView::saveAsMarkdown(QString& strIndexFileName, bool bSaveRes
     Q_UNUSED(bSaveResource);
     if (strIndexFileName.isEmpty())
         return;
-    //
-    if (::WizPathFileExists(strIndexFileName))
-    {
-        ::WizDeleteFile(strIndexFileName);
-    }
-    // prepare note data
-    const WIZDOCUMENTDATA& doc = view()->note();
-    WizDatabase& db = m_dbMgr.db(doc.strKbGUID);
-    // 导出HTML和资源文件到目标文件地址
-    if (!db.exportToHtmlFile(doc, strIndexFileName)) {
+    WizDocumentView* documentView = view();
+    if (!documentView)
         return;
-    }
-    // cannot be standard markdown for inner contanined table, todo, picture
-    page()->runJavaScript(QString("WizEditor.getMarkdownSrc({unEscapeHtml: true});"), [=](const QVariant& vModified){
-        //
-        QString source = vModified.toString();
-        //
-        QString fileTitle = Utils::WizMisc::extractFileTitle(strIndexFileName);
-
-        QString strResFolder = fileTitle.toHtmlEscaped() + "_files/";
-        source.replace("index_files/", strResFolder);
-        //
-        ::WizSaveUnicodeTextToUtf8File(strIndexFileName, source, false);
-    });
+    QPointer<WizDocumentWebView> self(this);
+    QPointer<WizDatabase> dbPtr(&m_dbMgr.db(documentView->note().strKbGUID));
+    WIZDOCUMENTDATA docData;
+    if (!dbPtr || !dbPtr->documentFromGuid(documentView->note().strGUID, docData))
+        docData = documentView->note();
+    const QString strFinalFileName = strIndexFileName;
+    auto reporter = std::make_shared<ExportFailureReporter>();
+    reporter->web = self;
+    auto doExport = [=](const WIZDOCUMENTDATA& savedDoc) {
+        const WIZDOCUMENTDATA doc = savedDoc;
+        if (!dbPtr)
+        {
+            reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: can't export html file."));
+            return;
+        }
+        QString strStageDir;
+        QString strStageFileName;
+        if (!prepareExportStage(strFinalFileName, strStageDir, strStageFileName))
+        {
+            reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: can't write file."));
+            return;
+        }
+        auto cleanupStage = [=]() { QDir(strStageDir).removeRecursively(); };
+        if (!dbPtr->exportToHtmlFile(doc, strStageFileName))
+        {
+            cleanupStage();
+            reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: can't export html file."));
+            return;
+        }
+        const QString strResFolder = normalizeExportedResourceFolder(strStageFileName);
+        auto finishWithSource = [=](QString source) {
+            if (source.trimmed().isEmpty())
+            {
+                cleanupStage();
+                reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: note content is empty."));
+                return;
+            }
+            source = markdownSourceWithResources(source, strResFolder);
+            if (!::WizSaveUnicodeTextToUtf8File(strStageFileName, source, false))
+            {
+                cleanupStage();
+                reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: can't write file."));
+                return;
+            }
+            QString strError;
+            if (!commitExportStage(strStageDir, strStageFileName, strFinalFileName, strResFolder, &strError))
+            {
+                if (!strError.isEmpty())
+                    TOLOG(strError);
+                cleanupStage();
+                reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: can't write file."));
+                return;
+            }
+            cleanupStage();
+        };
+        if (self && self->isEditing() && isExportNoteActive(self, doc.strGUID))
+        {
+            QPointer<QWebEnginePage> pagePtr(self->page());
+            if (!pagePtr)
+            {
+                finishWithSource(markdownSourceForExport(QVariant(), self, dbPtr, doc));
+                return;
+            }
+            // cannot be standard markdown for inner contanined table, todo, picture
+            pagePtr->runJavaScript(QString("WizEditor.getMarkdownSrc({escapeHtml: false});"),
+                                   [=](const QVariant& vModified) {
+                finishWithSource(markdownSourceForExport(vModified, self, dbPtr, doc));
+            });
+            return;
+        }
+        finishWithSource(markdownSourceForExport(QVariant(), self, dbPtr, doc));
+    };
+    flushNoteBeforeExport(self, dbPtr, docData, doExport);
 }
 
 void WizDocumentWebView::saveAsPlainMarkdown(QString& destFileName, std::function<void(QString fileName)> callback)
 {
     if (destFileName.isEmpty())
         return;
-    //
-    if (::WizPathFileExists(destFileName))
-    {
-        ::WizDeleteFile(destFileName);
-    }
-    page()->runJavaScript(QString("WizEditor.getMarkdownSrc({unEscapeHtml: true});"), [=](const QVariant& vModified){
-        //
-        QString source = vModified.toString();
-        //
-        QString fileTitle = Utils::WizMisc::extractFileTitle(destFileName);
-        //
-        if(::WizSaveUnicodeTextToUtf8File(destFileName, source, false))
-            callback(destFileName);
-    });
+    WizDocumentView* documentView = view();
+    if (!documentView)
+        return;
+    QPointer<WizDocumentWebView> self(this);
+    QPointer<WizDatabase> dbPtr(&m_dbMgr.db(documentView->note().strKbGUID));
+    WIZDOCUMENTDATA docData;
+    if (!dbPtr || !dbPtr->documentFromGuid(documentView->note().strGUID, docData))
+        docData = documentView->note();
+    const QString strFinalFileName = destFileName;
+    auto reporter = std::make_shared<ExportFailureReporter>();
+    reporter->web = self;
+    auto doExport = [=](const WIZDOCUMENTDATA& savedDoc) {
+        const WIZDOCUMENTDATA doc = savedDoc;
+        auto finishWithSource = [=](QString source) {
+            if (source.trimmed().isEmpty())
+            {
+                reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: note content is empty."));
+                return;
+            }
+            const QString strTempFileName = strFinalFileName + ".wiz-export-" + ::WizGenGUIDLowerCaseLetterOnly();
+            if (!::WizSaveUnicodeTextToUtf8File(strTempFileName, source, false))
+            {
+                QFile::remove(strTempFileName);
+                reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: can't write file."));
+                return;
+            }
+            if (!replaceFileWithStaged(strTempFileName, strFinalFileName))
+            {
+                QFile::remove(strTempFileName);
+                reporter->report(WizDocumentWebView::tr("Failed to export note as Markdown: can't write file."));
+                return;
+            }
+            if (callback)
+                callback(strFinalFileName);
+        };
+        if (self && self->isEditing() && isExportNoteActive(self, doc.strGUID))
+        {
+            QPointer<QWebEnginePage> pagePtr(self->page());
+            if (!pagePtr)
+            {
+                finishWithSource(markdownSourceForExport(QVariant(), self, dbPtr, doc));
+                return;
+            }
+            pagePtr->runJavaScript(QString("WizEditor.getMarkdownSrc({escapeHtml: false});"),
+                                   [=](const QVariant& vModified) {
+                finishWithSource(markdownSourceForExport(vModified, self, dbPtr, doc));
+            });
+            return;
+        }
+        finishWithSource(markdownSourceForExport(QVariant(), self, dbPtr, doc));
+    };
+    flushNoteBeforeExport(self, dbPtr, docData, doExport);
 }
 
 void WizDocumentWebView::saveAsPlainText(QString& destFileName, std::function<void(QString fileName)> callback)
@@ -2358,6 +2893,9 @@ void WizDocumentWebView::saveAsPlainText(QString& destFileName, std::function<vo
  */
 void WizDocumentWebView::saveAsHtml()
 {
+    WizDocumentView* documentView = view();
+    if (!documentView)
+        return;
     CString strTitle = view()->note().strTitle;
     WizMakeValidFileNameNoPath(strTitle);
     strTitle = Utils::WizMisc::extractFileTitle(strTitle);
@@ -2374,32 +2912,91 @@ void WizDocumentWebView::saveAsHtml()
     //
     strInitPath = Utils::WizMisc::extractFilePath(strIndexFileName);
     //
-    const WIZDOCUMENTDATA& doc = view()->note();
-    WizDatabase& db = m_dbMgr.db(doc.strKbGUID);
-    //
-    if (!db.exportToHtmlFile(doc, strIndexFileName)) {
-        return;
-    }
-    //
-    if (WizIsMarkdownNote(doc))
-    {
-        QString strScript = QString("WizReader.getRenderDocument();");
-        page()->runJavaScript(strScript, [=](const QVariant& vRet) {
-            //
-            QString strHtml = vRet.toString();
-            //
-            if (!strHtml.isEmpty())
+    QPointer<WizDocumentWebView> self(this);
+    QPointer<WizDatabase> dbPtr(&m_dbMgr.db(documentView->note().strKbGUID));
+    WIZDOCUMENTDATA docData;
+    if (!dbPtr || !dbPtr->documentFromGuid(documentView->note().strGUID, docData))
+        docData = documentView->note();
+    const QString strFinalFileName = strIndexFileName;
+    auto reporter = std::make_shared<ExportFailureReporter>();
+    reporter->web = self;
+    auto doExport = [=](const WIZDOCUMENTDATA& savedDoc) {
+        const WIZDOCUMENTDATA doc = savedDoc;
+        if (!dbPtr)
+        {
+            reporter->report(WizDocumentWebView::tr("Failed to export note as HTML."));
+            return;
+        }
+        QString strStageDir;
+        QString strStageFileName;
+        if (!prepareExportStage(strFinalFileName, strStageDir, strStageFileName))
+        {
+            reporter->report(WizDocumentWebView::tr("Failed to export note as HTML."));
+            return;
+        }
+        auto cleanupStage = [=]() { QDir(strStageDir).removeRecursively(); };
+        if (!dbPtr->exportToHtmlFile(doc, strStageFileName))
+        {
+            cleanupStage();
+            reporter->report(WizDocumentWebView::tr("Failed to export note as HTML."));
+            return;
+        }
+        const QString strResFolder = normalizeExportedResourceFolder(strStageFileName);
+        const QString strFileTitle = Utils::WizMisc::extractFileTitle(strStageFileName);
+        QString strBaseHtml;
+        if (::WizLoadUnicodeTextFromFile(strStageFileName, strBaseHtml))
+        {
+            strBaseHtml = rewriteExportedHtmlFolderRef(strBaseHtml, strFileTitle, strResFolder);
+            ::WizSaveUnicodeTextToUtf8File(strStageFileName, strBaseHtml, true);
+        }
+        auto finishWithHtml = [=](QString strHtml) {
+            if (!strHtml.trimmed().isEmpty())
             {
-                QString fileTitle = Utils::WizMisc::extractFileTitle(strIndexFileName);
-                QString resourcePath = fileTitle + "_files/";
-                strHtml.replace("index_files/", resourcePath);
-                //
-                ::WizSaveUnicodeTextToUtf8File(strIndexFileName, strHtml, true);
+                if (!::WizSaveUnicodeTextToUtf8File(strStageFileName, strHtml, true))
+                {
+                    cleanupStage();
+                    reporter->report(WizDocumentWebView::tr("Failed to export note as HTML."));
+                    return;
+                }
             }
-            //
-        });
-
-    }
+            QString strError;
+            if (!commitExportStage(strStageDir, strStageFileName, strFinalFileName, strResFolder, &strError))
+            {
+                if (!strError.isEmpty())
+                    TOLOG(strError);
+                cleanupStage();
+                reporter->report(WizDocumentWebView::tr("Failed to export note as HTML."));
+                return;
+            }
+            cleanupStage();
+        };
+        auto finishWithSavedHtml = [=]() {
+            QString strHtml = readSavedNoteHtml(dbPtr.data(), doc);
+            if (!strHtml.trimmed().isEmpty())
+                finishWithHtml(rewriteReaderHtmlIndexFiles(strHtml, strResFolder));
+            else
+                finishWithHtml(QString());
+        };
+        if (WizIsMarkdownNote(doc) && self && !self->isEditing() && isExportNoteActive(self, doc.strGUID))
+        {
+            QPointer<QWebEnginePage> pagePtr(self->page());
+            if (pagePtr)
+            {
+                pagePtr->runJavaScript(QString("WizReader.getRenderDocument();"), [=](const QVariant& vRet) {
+                    QString strHtml = vRet.toString();
+                    if (!isExportNoteActive(self, doc.strGUID))
+                        strHtml.clear();
+                    if (!strHtml.trimmed().isEmpty())
+                        finishWithHtml(rewriteReaderHtmlIndexFiles(strHtml, strResFolder));
+                    else
+                        finishWithSavedHtml();
+                });
+                return;
+            }
+        }
+        finishWithSavedHtml();
+    };
+    flushNoteBeforeExport(self, dbPtr, docData, doExport);
 }
 
 /**

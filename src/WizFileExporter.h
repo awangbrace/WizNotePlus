@@ -25,6 +25,10 @@ public:
         PDF      = 1 << 3
     };
 
+    // Convert note HTML (both rich text HTML and the HTML used to store
+    // Markdown source lines) into Markdown text.
+    static QString htmlToMarkdown(const QString &html);
+
     bool exportNote(const WIZDOCUMENTDATA &doc,
                     const QString &destFolder,
                     const ExportFormat format,

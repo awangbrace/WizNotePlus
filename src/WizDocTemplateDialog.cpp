@@ -94,6 +94,7 @@ bool getGenericTemplateData(QList<TemplateData>& tmplList)
     tmplMarkdown.strFileName = Utils::WizPathResolve::resourcesPath() + "templates/generic/markdown.md.ziw";
     tmplMarkdown.strName = QObject::tr("Markdown Note");
     tmplMarkdown.strTitle = QObject::tr("Markdown Note.md");
+    tmplMarkdown.buildInName = "lite/markdown";
     tmplMarkdown.isFree = true;
     tmplList.append(tmplMarkdown);
     //
@@ -530,6 +531,7 @@ bool getTemplateListFroNewNoteMenu(QList<TemplateData>& tmplList)
     tmplMarkdown.strFileName = Utils::WizPathResolve::resourcesPath() + "templates/generic/markdown.md.ziw";
     tmplMarkdown.strName = QObject::tr("Markdown Note");
     tmplMarkdown.strTitle = QObject::tr("Markdown Note.md");
+    tmplMarkdown.buildInName = "lite/markdown";
     tmplMarkdown.isFree = true;
     tmplList.append(tmplMarkdown);
 
