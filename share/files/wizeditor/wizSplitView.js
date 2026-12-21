@@ -5,6 +5,8 @@
         return;
     }
 
+    var SCRIPT_URL = (document.currentScript && document.currentScript.src) || '';
+    var SCRIPT_BASE = SCRIPT_URL ? SCRIPT_URL.slice(0, SCRIPT_URL.lastIndexOf('/') + 1) : '';
     var STYLE_ID = 'wiz-split-view-style';
     var ROOT_ID = 'wiz-split-root';
     var PREVIEW_ID = 'wiz-split-preview';
@@ -15,6 +17,14 @@
     var COMPACT_WIDTH = 720;
     var RENDER_DELAY = 300;
     var SYNC_GUARD_MS = 90;
+    var RENDER_TIMEOUT_MS = 6000;
+    var FRONTMATTER_BAR_CLASS = 'wiz-frontmatter';
+    var MERMAID_CONTAINER_CLASS = 'wiz-mermaid';
+    var MERMAID_SCRIPT_REL = 'dependency/mermaid/mermaid.min.js';
+    var SPLIT_CLASSES = ['wiz-split-active', 'wiz-split-compact',
+                         'wiz-split-compact-preview', 'wiz-split-dragging'];
+    var SPLIT_STYLE_PROPS = ['--wiz-split-left', '--wiz-split-bg',
+                             '--wiz-split-color', '--wiz-split-border'];
 
     var state = {
         active: false,
@@ -32,7 +42,16 @@
         rendering: false,
         lastSourceSync: 0,
         lastPreviewSync: 0,
-        handlers: []
+        handlers: [],
+        saveToken: null,
+        saving: false,
+        dragTeardown: null,
+        renderSeq: 0,
+        renderingSrc: null,
+        renderFailed: false,
+        renderFailures: 0,
+        mermaidPromise: null,
+        mermaidTheme: null
     };
 
     function addStyle() {
@@ -152,7 +171,26 @@
             '#' + PREVIEW_ID + ' hr { border: none; border-top: 1px solid #eaecef; margin: 1.5em 0; }',
             '#' + PREVIEW_ID + ' code { font-family: Consolas, "Liberation Mono", Menlo, monospace; font-size: 0.92em; background: rgba(27,31,35,.05); padding: 0.15em 0.35em; border-radius: 3px; }',
             '#' + PREVIEW_ID + ' pre { background: #f6f8fa; padding: 12px 14px; border-radius: 4px; overflow-x: auto; }',
-            '#' + PREVIEW_ID + ' pre code { background: transparent; padding: 0; }'
+            '#' + PREVIEW_ID + ' pre code { background: transparent; padding: 0; }',
+            '#' + PREVIEW_ID + ' .' + FRONTMATTER_BAR_CLASS + ' {',
+            '  display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;',
+            '  margin: 0 0 16px; padding: 9px 12px; box-sizing: border-box;',
+            '  border: 1px solid rgba(127,127,127,.28); border-radius: 6px;',
+            '  background: rgba(127,127,127,.08); color: inherit;',
+            '  font-size: 13px; line-height: 1.5; text-align: left;',
+            '}',
+            '#' + PREVIEW_ID + ' .wiz-frontmatter-row { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; max-width: 100%; }',
+            '#' + PREVIEW_ID + ' .wiz-frontmatter-key { color: rgba(127,127,127,.95); font-weight: 600; white-space: nowrap; }',
+            '#' + PREVIEW_ID + ' .wiz-frontmatter-key::after { content: ":"; }',
+            '#' + PREVIEW_ID + ' .wiz-frontmatter-value { color: inherit; word-break: break-word; }',
+            '#' + PREVIEW_ID + ' .wiz-frontmatter-value code { font-size: 12px; white-space: pre-wrap; }',
+            '#' + PREVIEW_ID + ' .wiz-frontmatter-list { display: inline-flex; flex-wrap: wrap; gap: 4px; }',
+            '#' + PREVIEW_ID + ' .wiz-frontmatter-chip { display: inline-block; padding: 1px 8px; border-radius: 10px; background: rgba(43,123,185,.14); color: inherit; font-size: 12px; line-height: 1.6; }',
+            '#' + PREVIEW_ID + ' .' + MERMAID_CONTAINER_CLASS + ' { margin: 0 0 1em; padding: 6px 0; overflow-x: auto; text-align: center; }',
+            '#' + PREVIEW_ID + ' .' + MERMAID_CONTAINER_CLASS + '[aria-busy="true"] { color: rgba(127,127,127,.85); font-size: 13px; }',
+            '#' + PREVIEW_ID + ' .' + MERMAID_CONTAINER_CLASS + ' svg { max-width: 100%; height: auto; }',
+            '#' + PREVIEW_ID + ' .wiz-mermaid-error { text-align: left; padding: 10px 12px; border: 1px solid rgba(200,80,80,.45); border-radius: 6px; background: rgba(200,80,80,.06); }',
+            '#' + PREVIEW_ID + ' .wiz-mermaid-error pre { margin: 8px 0 0; background: rgba(127,127,127,.1); }'
         ].join('\n');
         var style = document.createElement('style');
         style.id = STYLE_ID;
@@ -213,6 +251,94 @@
         state.handlers.push({ target: target, event: event, handler: handler, options: options });
     }
 
+    function isMathJaxStyle(style) {
+        return !!style && (/MathJax|MJX_/i.test(style.id || '') ||
+            /MathJax|MJX_/i.test(style.textContent || ''));
+    }
+
+    // Collect top-level MathJax style/helper nodes that must never be saved
+    // into the note HTML. Head styles are matched by text as well as id
+    // because some MathJax builds assign ids to their generated styles.
+    function collectMathJaxNodes(doc) {
+        var nodes = [];
+        if (!doc) {
+            return nodes;
+        }
+        var styles = doc.head ? doc.head.querySelectorAll('style') : [];
+        for (var i = 0; i < styles.length; i++) {
+            if (isMathJaxStyle(styles[i])) {
+                nodes.push(styles[i]);
+            }
+        }
+        if (!doc.body) {
+            return nodes;
+        }
+        var bodyMatches = [];
+        var all = doc.body.querySelectorAll('[id]');
+        for (var j = 0; j < all.length; j++) {
+            var el = all[j];
+            if (/^(MathJax|MJX)/i.test(el.id || '') ||
+                (el.querySelector && el.querySelector('#MathJax_SVG_glyphs'))) {
+                bodyMatches.push(el);
+            }
+        }
+        var children = doc.body.children || [];
+        for (var k = 0; k < children.length; k++) {
+            var child = children[k];
+            if ((/^(MathJax|MJX)/i.test(child.id || '') ||
+                (child.querySelector && child.querySelector('#MathJax_SVG_glyphs'))) &&
+                bodyMatches.indexOf(child) < 0) {
+                bodyMatches.push(child);
+            }
+        }
+        for (var m = 0; m < bodyMatches.length; m++) {
+            var candidate = bodyMatches[m];
+            var parent = candidate.parentNode;
+            var nested = false;
+            while (parent && parent !== doc.body) {
+                if (bodyMatches.indexOf(parent) >= 0) {
+                    nested = true;
+                    break;
+                }
+                parent = parent.parentNode;
+            }
+            if (!nested) {
+                nodes.push(candidate);
+            }
+        }
+        return nodes;
+    }
+
+    function removeMathJaxNodes(doc) {
+        var nodes = collectMathJaxNodes(doc);
+        for (var i = nodes.length - 1; i >= 0; i--) {
+            if (nodes[i].parentNode) {
+                nodes[i].parentNode.removeChild(nodes[i]);
+            }
+        }
+    }
+
+    function removeSplitClasses(htmlEl) {
+        if (!htmlEl || !htmlEl.classList) {
+            return;
+        }
+        for (var i = 0; i < SPLIT_CLASSES.length; i++) {
+            htmlEl.classList.remove(SPLIT_CLASSES[i]);
+        }
+    }
+
+    function removeSplitStyleProps(htmlEl) {
+        if (!htmlEl || !htmlEl.style) {
+            return;
+        }
+        for (var i = 0; i < SPLIT_STYLE_PROPS.length; i++) {
+            htmlEl.style.removeProperty(SPLIT_STYLE_PROPS[i]);
+        }
+        if (!htmlEl.getAttribute('style')) {
+            htmlEl.removeAttribute('style');
+        }
+    }
+
     function applyRatio(ratio) {
         ratio = Math.max(MIN_RATIO, Math.min(MAX_RATIO, ratio));
         state.ratio = ratio;
@@ -246,10 +372,588 @@
         if (state.compactButton) {
             state.compactButton.textContent = state.compactPreview ? '返回编辑' : '预览';
         }
+        if (state.compactPreview) {
+            // The preview was hidden (and may have a pending debounce) when the
+            // user opens it in compact mode. Render the latest source first.
+            if (state.timer) {
+                clearTimeout(state.timer);
+                state.timer = null;
+                renderNow();
+            }
+            syncFromSource();
+        }
     }
 
     function sourceScroller() {
         return document.scrollingElement || document.documentElement;
+    }
+
+    // ---------------------------------------------------------------------
+    // YAML frontmatter (preview property bar) and Mermaid rendering.
+    // Both are preview-only decorations: renderNow passes a prepared copy to
+    // the existing marked pipeline, and beginSave removes the whole preview
+    // root before content is serialized, so generated DOM never reaches the
+    // saved note HTML.
+    // ---------------------------------------------------------------------
+
+    function displayFrontmatterValue(value) {
+        if (value === null || value === undefined) {
+            return 'null';
+        }
+        if (typeof value === 'boolean') {
+            return value ? 'true' : 'false';
+        }
+        if (typeof value === 'object') {
+            try {
+                return JSON.stringify(value);
+            } catch (e) {
+                return String(value);
+            }
+        }
+        if (value === '') {
+            return '—';
+        }
+        return String(value);
+    }
+
+    function splitSimpleYamlList(text) {
+        var out = [];
+        var current = '';
+        var quote = '';
+        for (var i = 0; i < text.length; i++) {
+            var ch = text.charAt(i);
+            if (quote) {
+                if (quote === '"' && ch === '\\' && i + 1 < text.length) {
+                    current += ch + text.charAt(++i);
+                    continue;
+                }
+                current += ch;
+                if (ch === quote) {
+                    if (quote === "'" && text.charAt(i + 1) === "'") {
+                        current += text.charAt(++i);
+                    } else {
+                        quote = '';
+                    }
+                }
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                quote = ch;
+                current += ch;
+            } else if (ch === ',') {
+                out.push(current.trim());
+                current = '';
+            } else {
+                current += ch;
+            }
+        }
+        if (current.trim() || out.length) {
+            out.push(current.trim());
+        }
+        return out;
+    }
+
+    function parseSimpleYamlValue(raw) {
+        var value = String(raw === null || raw === undefined ? '' : raw).trim();
+        if (!value) {
+            return '';
+        }
+        if (value.charAt(0) === '"' && value.charAt(value.length - 1) === '"' && value.length >= 2) {
+            try {
+                return JSON.parse(value);
+            } catch (e) {
+                return value.slice(1, -1);
+            }
+        }
+        if (value.charAt(0) === "'" && value.charAt(value.length - 1) === "'" && value.length >= 2) {
+            return value.slice(1, -1).replace(/''/g, "'");
+        }
+        if (value.charAt(0) === '[' && value.charAt(value.length - 1) === ']') {
+            var inner = value.slice(1, -1).trim();
+            if (!inner) {
+                return [];
+            }
+            var parts = splitSimpleYamlList(inner);
+            var list = [];
+            for (var i = 0; i < parts.length; i++) {
+                list.push(parseSimpleYamlValue(parts[i]));
+            }
+            return list;
+        }
+        value = value.replace(/\s+#.*$/, '').trim();
+        if (!value) {
+            return '';
+        }
+        if (/^(true|false)$/i.test(value)) {
+            return /^true$/i.test(value);
+        }
+        if (/^(null|~)$/i.test(value)) {
+            return null;
+        }
+        if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) {
+            return Number(value);
+        }
+        return value;
+    }
+
+    function parseSimpleYaml(text) {
+        var root = {};
+        var currentKey = null;
+        var lines = String(text || '').split(/\r?\n/);
+        for (var i = 0; i < lines.length; i++) {
+            var raw = lines[i];
+            if (!raw.trim() || /^\s*#/.test(raw)) {
+                continue;
+            }
+            var indent = raw.length - raw.replace(/^\s+/, '').length;
+            var content = raw.slice(indent);
+            if (indent === 0) {
+                var top = /^([^:#][^:]*?)\s*:\s*(.*?)\s*$/.exec(content);
+                if (!top || !top[1].trim()) {
+                    return { ok: false };
+                }
+                currentKey = top[1].trim();
+                if (top[2] === '') {
+                    root[currentKey] = undefined;
+                } else {
+                    root[currentKey] = parseSimpleYamlValue(top[2]);
+                    currentKey = null;
+                }
+                continue;
+            }
+            if (!currentKey) {
+                return { ok: false };
+            }
+            if (/^-\s+/.test(content) || content === '-') {
+                if (!Array.isArray(root[currentKey])) {
+                    if (root[currentKey] !== undefined && root[currentKey] !== null) {
+                        return { ok: false };
+                    }
+                    root[currentKey] = [];
+                }
+                root[currentKey].push(parseSimpleYamlValue(content === '-' ? '' : content.replace(/^-\s+/, '')));
+            } else {
+                var nested = /^([^:#][^:]*?)\s*:\s*(.*?)\s*$/.exec(content);
+                if (!nested || !nested[1].trim()) {
+                    return { ok: false };
+                }
+                if (!root[currentKey] || typeof root[currentKey] !== 'object' || Array.isArray(root[currentKey])) {
+                    if (root[currentKey] !== undefined && root[currentKey] !== null) {
+                        return { ok: false };
+                    }
+                    root[currentKey] = {};
+                }
+                root[currentKey][nested[1].trim()] = parseSimpleYamlValue(nested[2]);
+            }
+        }
+        for (var key in root) {
+            if (root[key] === undefined) {
+                root[key] = null;
+            }
+        }
+        return { ok: true, data: root };
+    }
+
+    function parseYamlFrontmatter(text) {
+        if (window.jsyaml && typeof window.jsyaml.load === 'function') {
+            try {
+                var schema = window.jsyaml.JSON_SCHEMA || window.jsyaml.CORE_SCHEMA;
+                var data = schema ? window.jsyaml.load(text, { schema: schema }) : window.jsyaml.load(text);
+                if (data && typeof data === 'object' && !Array.isArray(data)) {
+                    return { ok: true, data: data };
+                }
+                return { ok: false };
+            } catch (e) {
+                return { ok: false };
+            }
+        }
+        return parseSimpleYaml(text);
+    }
+
+    function splitFrontmatter(source) {
+        var src = String(source === null || source === undefined ? '' : source);
+        if (src.charCodeAt(0) === 0xFEFF) {
+            src = src.slice(1);
+        }
+        var lines = src.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+        // WizEditor's Markdown extraction can prepend empty lines for hidden
+        // helper nodes, so skip leading blank lines before the delimiter.
+        var start = 0;
+        while (start < lines.length && /^[ \t]*$/.test(lines[start])) {
+            start++;
+        }
+        if (lines.length - start < 3 || !/^---[ \t]*$/.test(lines[start])) {
+            return { frontmatter: null, markdown: source };
+        }
+        var end = -1;
+        for (var i = start + 1; i < lines.length; i++) {
+            if (/^(---|\.\.\.)[ \t]*$/.test(lines[i])) {
+                end = i;
+                break;
+            }
+        }
+        if (end < 0) {
+            return { frontmatter: null, markdown: source };
+        }
+        var yamlText = lines.slice(start + 1, end).join('\n');
+        if (!yamlText.trim()) {
+            return { frontmatter: null, markdown: source };
+        }
+        var parsed = parseYamlFrontmatter(yamlText);
+        if (!parsed || !parsed.ok || !parsed.data ||
+            typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+            return { frontmatter: null, markdown: source };
+        }
+        if (!Object.keys(parsed.data).length) {
+            return { frontmatter: null, markdown: source };
+        }
+        return { frontmatter: parsed.data, markdown: lines.slice(end + 1).join('\n') };
+    }
+
+    function renderFrontmatterBar(preview, data) {
+        var bar = document.createElement('div');
+        bar.className = FRONTMATTER_BAR_CLASS;
+        bar.setAttribute('data-wiz-split-ui', '1');
+        bar.setAttribute('contenteditable', 'false');
+        bar.setAttribute('aria-label', 'YAML frontmatter');
+        var keys = Object.keys(data);
+        for (var i = 0; i < keys.length; i++) {
+            var key = keys[i];
+            var value = data[key];
+            var row = document.createElement('div');
+            row.className = 'wiz-frontmatter-row';
+            var keyEl = document.createElement('span');
+            keyEl.className = 'wiz-frontmatter-key';
+            keyEl.textContent = key;
+            var valueEl = document.createElement('span');
+            valueEl.className = 'wiz-frontmatter-value';
+            if (Array.isArray(value)) {
+                valueEl.className += ' wiz-frontmatter-list';
+                if (!value.length) {
+                    valueEl.textContent = '—';
+                }
+                for (var j = 0; j < value.length; j++) {
+                    var chip = document.createElement('span');
+                    chip.className = 'wiz-frontmatter-chip';
+                    chip.textContent = displayFrontmatterValue(value[j]);
+                    valueEl.appendChild(chip);
+                }
+            } else if (value && typeof value === 'object') {
+                var code = document.createElement('code');
+                code.textContent = displayFrontmatterValue(value);
+                valueEl.appendChild(code);
+            } else {
+                valueEl.textContent = displayFrontmatterValue(value);
+            }
+            row.appendChild(keyEl);
+            row.appendChild(valueEl);
+            bar.appendChild(row);
+        }
+        preview.insertBefore(bar, preview.firstChild);
+    }
+
+    var mermaidTokenSeq = 0;
+
+    function preparePreviewSource(source) {
+        var fm = splitFrontmatter(source);
+        var normalized = fm.markdown.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        var lines = normalized.split('\n');
+        var out = [];
+        var blocks = [];
+        for (var i = 0; i < lines.length; i++) {
+            var open = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+            if (!open) {
+                out.push(lines[i]);
+                continue;
+            }
+            var fence = open[2];
+            var info = open[3].trim();
+            var close = -1;
+            for (var j = i + 1; j < lines.length; j++) {
+                var closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[j]);
+                if (closing && closing[1].charAt(0) === fence.charAt(0) && closing[1].length >= fence.length) {
+                    close = j;
+                    break;
+                }
+            }
+            if (close < 0) {
+                out.push(lines[i]);
+                continue;
+            }
+            var lang = info.split(/\s+/)[0].toLowerCase();
+            if (lang === 'mermaid') {
+                var indent = open[1].length;
+                var codeLines = [];
+                for (var k = i + 1; k < close; k++) {
+                    var line = lines[k];
+                    if (indent > 0 && line.slice(0, indent).trim() === '') {
+                        line = line.slice(indent);
+                    }
+                    codeLines.push(line);
+                }
+                var token = 'WIZMERMAID' + (++mermaidTokenSeq) + 'X' + blocks.length + 'END';
+                blocks.push({ token: token, code: codeLines.join('\n') });
+                out.push(token);
+            } else {
+                for (var m = i; m <= close; m++) {
+                    out.push(lines[m]);
+                }
+            }
+            i = close;
+        }
+        return { frontmatter: fm.frontmatter, blocks: blocks, markdown: out.join('\n') };
+    }
+
+    function dependencyUrl(relativePath) {
+        if (!SCRIPT_BASE) {
+            return '';
+        }
+        return SCRIPT_BASE + relativePath;
+    }
+
+    function loadMermaid() {
+        if (window.mermaid && typeof window.mermaid.renderAsync === 'function') {
+            return Promise.resolve(window.mermaid);
+        }
+        if (state.mermaidPromise) {
+            return state.mermaidPromise;
+        }
+        var url = dependencyUrl(MERMAID_SCRIPT_REL);
+        if (!url) {
+            return Promise.reject(new Error('Mermaid 依赖路径不可用'));
+        }
+        state.mermaidPromise = new Promise(function (resolve, reject) {
+            var script = document.createElement('script');
+            script.type = 'text/javascript';
+            script.async = true;
+            script.src = url;
+            script.setAttribute('wiz_style', 'unsave');
+            script.setAttribute('data-wiz-split-ui', '1');
+            script.onload = function () {
+                if (window.mermaid && typeof window.mermaid.renderAsync === 'function') {
+                    resolve(window.mermaid);
+                } else {
+                    state.mermaidPromise = null;
+                    reject(new Error('Mermaid 已加载但 renderAsync 不可用'));
+                }
+            };
+            script.onerror = function () {
+                state.mermaidPromise = null;
+                if (script.parentNode) {
+                    script.parentNode.removeChild(script);
+                }
+                reject(new Error('无法加载 ' + url));
+            };
+            (document.head || document.documentElement).appendChild(script);
+        });
+        return state.mermaidPromise;
+    }
+
+    function previewIsDark() {
+        try {
+            var el = state.preview || document.body;
+            var style = window.getComputedStyle(el);
+            var bg = style && style.backgroundColor;
+            var match = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/.exec(bg || '');
+            if (match && (match[4] === undefined || parseFloat(match[4]) > 0.1)) {
+                var lum = 0.2126 * parseInt(match[1], 10) +
+                    0.7152 * parseInt(match[2], 10) +
+                    0.0722 * parseInt(match[3], 10);
+                return lum < 128;
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    function ensureMermaidConfigured(mermaid) {
+        var theme = previewIsDark() ? 'dark' : 'default';
+        if (state.mermaidTheme === theme) {
+            return;
+        }
+        try {
+            mermaid.initialize({
+                startOnLoad: false,
+                securityLevel: 'strict',
+                theme: theme,
+                fontFamily: 'inherit',
+                flowchart: { useMaxWidth: true, htmlLabels: true },
+                sequence: { useMaxWidth: true }
+            });
+            state.mermaidTheme = theme;
+        } catch (e) {}
+    }
+
+    function cleanupMermaidTempNodes(id) {
+        var ids = ['d' + id, 'i' + id];
+        for (var i = 0; i < ids.length; i++) {
+            var node = document.getElementById(ids[i]);
+            if (node && node.parentNode) {
+                node.parentNode.removeChild(node);
+            }
+        }
+    }
+
+    function showMermaidError(container, code, message) {
+        container.removeAttribute('aria-busy');
+        container.className = MERMAID_CONTAINER_CLASS + ' wiz-mermaid-error';
+        while (container.firstChild) {
+            container.removeChild(container.firstChild);
+        }
+        var title = document.createElement('div');
+        title.textContent = 'Mermaid 渲染失败' + (message ? '：' + message : '');
+        var pre = document.createElement('pre');
+        var codeEl = document.createElement('code');
+        codeEl.textContent = code;
+        pre.appendChild(codeEl);
+        container.appendChild(title);
+        container.appendChild(pre);
+    }
+
+    function renderMermaidBlocks(items, seq) {
+        if (!items.length) {
+            return;
+        }
+        loadMermaid().then(function (mermaid) {
+            if (seq !== state.renderSeq || !state.active) {
+                return;
+            }
+            ensureMermaidConfigured(mermaid);
+            var index = 0;
+            function next() {
+                if (seq !== state.renderSeq || !state.active) {
+                    return;
+                }
+                while (index < items.length && !items[index].container.isConnected) {
+                    index++;
+                }
+                if (index >= items.length) {
+                    return;
+                }
+                var item = items[index++];
+                var id = 'wizMermaid' + seq + 'n' + index;
+                var pending;
+                try {
+                    if (typeof mermaid.renderAsync === 'function') {
+                        pending = mermaid.renderAsync(id, item.code);
+                    } else {
+                        pending = new Promise(function (resolve) {
+                            mermaid.render(id, item.code, resolve, item.container);
+                        });
+                    }
+                } catch (e) {
+                    pending = Promise.reject(e);
+                }
+                Promise.resolve(pending).then(function (result) {
+                    cleanupMermaidTempNodes(id);
+                    if (seq !== state.renderSeq || !state.active) {
+                        return;
+                    }
+                    if (!item.container.isConnected) {
+                        next();
+                        return;
+                    }
+                    var svg = typeof result === 'string' ? result : (result && result.svg);
+                    if (!svg) {
+                        throw new Error('Mermaid 返回了空 SVG');
+                    }
+                    item.container.innerHTML = svg;
+                    item.container.removeAttribute('aria-busy');
+                    item.container.className = MERMAID_CONTAINER_CLASS + ' wiz-mermaid-rendered';
+                    next();
+                }).catch(function (err) {
+                    cleanupMermaidTempNodes(id);
+                    if (seq !== state.renderSeq || !state.active) {
+                        return;
+                    }
+                    if (item.container.isConnected) {
+                        showMermaidError(item.container, item.code, err && err.message ? err.message : String(err));
+                    }
+                    next();
+                });
+            }
+            next();
+        }).catch(function (err) {
+            if (seq !== state.renderSeq || !state.active) {
+                return;
+            }
+            for (var i = 0; i < items.length; i++) {
+                if (items[i].container.isConnected) {
+                    showMermaidError(items[i].container, items[i].code, err && err.message ? err.message : String(err));
+                }
+            }
+        });
+    }
+
+    function replaceMermaidPlaceholders(preview, blocks, seq) {
+        var lookup = {};
+        var i;
+        for (i = 0; i < blocks.length; i++) {
+            lookup[blocks[i].token] = { block: blocks[i], used: false };
+        }
+        var walker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT, null, false);
+        var textNodes = [];
+        while (walker.nextNode()) {
+            var node = walker.currentNode;
+            var value = (node.nodeValue || '').trim();
+            if (lookup[value] && !lookup[value].used) {
+                textNodes.push(node);
+            }
+        }
+        var items = [];
+        for (i = 0; i < textNodes.length; i++) {
+            var textNode = textNodes[i];
+            var token = (textNode.nodeValue || '').trim();
+            var entry = lookup[token];
+            if (!entry || entry.used) {
+                continue;
+            }
+            entry.used = true;
+            var target = textNode.parentNode;
+            if (!target) {
+                continue;
+            }
+            while (target !== preview && target.parentNode && target.parentNode !== preview &&
+                (target.textContent || '').trim() === token) {
+                target = target.parentNode;
+            }
+            var container = document.createElement('div');
+            container.className = MERMAID_CONTAINER_CLASS;
+            container.setAttribute('data-wiz-split-ui', '1');
+            container.setAttribute('contenteditable', 'false');
+            container.setAttribute('aria-busy', 'true');
+            container.textContent = '正在渲染 Mermaid…';
+            if (target === preview || !target.parentNode) {
+                preview.appendChild(container);
+            } else if ((target.textContent || '').trim() === token) {
+                target.parentNode.replaceChild(container, target);
+            } else {
+                target.replaceChild(container, textNode);
+            }
+            items.push({ container: container, code: entry.block.code });
+        }
+        if (items.length) {
+            renderMermaidBlocks(items, seq);
+        }
+    }
+
+    function applyPreviewDecorations(preview, prepared, seq) {
+        if (!preview || !prepared) {
+            return;
+        }
+        if (prepared.frontmatter) {
+            try {
+                renderFrontmatterBar(preview, prepared.frontmatter);
+            } catch (e) {}
+        }
+        if (prepared.blocks && prepared.blocks.length) {
+            try {
+                replaceMermaidPlaceholders(preview, prepared.blocks, seq);
+            } catch (e) {
+                if (window.console && console.error) {
+                    console.error('WizSplitView mermaid failed', e);
+                }
+            }
+        }
     }
 
     function scheduleRender() {
@@ -269,6 +973,7 @@
         if (!state.active || !state.preview) {
             return;
         }
+        var preview = state.preview;
         var src = '';
         try {
             if (window.WizEditor && typeof window.WizEditor.getMarkdownSrc === 'function') {
@@ -277,30 +982,86 @@
         } catch (e) {
             src = '';
         }
-        if (state.rendered && src === state.lastSrc) {
+        if (state.rendering && state.renderingSrc === src) {
             return;
         }
-        state.lastSrc = src;
-        state.rendered = true;
+        if (state.rendered && src === state.lastSrc && !state.renderFailed) {
+            return;
+        }
+        var prepared = preparePreviewSource(src);
+        var seq = ++state.renderSeq;
         state.rendering = true;
-        var done = function () {
+        state.renderingSrc = src;
+        state.renderFailed = false;
+        var finished = false;
+        var timeout = null;
+        var finishSuccess = function () {
+            if (finished || seq !== state.renderSeq || !state.active) {
+                return;
+            }
+            finished = true;
+            if (timeout) {
+                clearTimeout(timeout);
+            }
             state.rendering = false;
+            state.renderingSrc = null;
+            state.lastSrc = src;
+            state.rendered = true;
+            state.renderFailures = 0;
+            if (state.active && state.preview) {
+                try {
+                    applyPreviewDecorations(preview, prepared, seq);
+                } catch (e) {
+                    if (window.console && console.error) {
+                        console.error('WizSplitView preview decoration failed', e);
+                    }
+                }
+                syncFromSource();
+            }
         };
-        try {
-            if (window.WizEditor && typeof window.WizEditor.renderMarkdown === 'function') {
-                window.WizEditor.renderMarkdown(state.preview, src, done);
-            } else {
+        var failRender = function (err) {
+            if (finished || seq !== state.renderSeq) {
+                return;
+            }
+            finished = true;
+            if (timeout) {
+                clearTimeout(timeout);
+            }
+            state.rendering = false;
+            state.renderingSrc = null;
+            state.rendered = false;
+            state.lastSrc = null;
+            state.renderFailed = true;
+            state.renderFailures += 1;
+            if (window.console && console.error) {
+                console.error('WizSplitView render failed', err && (err.name ? err.name + ': ' + err.message : String(err)));
+            }
+            if (state.preview) {
                 state.preview.textContent = src;
-                done();
+            }
+            if (state.active && state.renderFailures < 4) {
+                setTimeout(function () {
+                    if (state.active) {
+                        scheduleRender();
+                    }
+                }, 300);
+            }
+        };
+        timeout = setTimeout(function () {
+            failRender(new Error('renderMarkdown timeout'));
+        }, RENDER_TIMEOUT_MS);
+        try {
+            if (!prepared.markdown.replace(/\s/g, '')) {
+                preview.innerHTML = '';
+                finishSuccess();
+            } else if (window.WizEditor && typeof window.WizEditor.renderMarkdown === 'function') {
+                window.WizEditor.renderMarkdown(preview, prepared.markdown, finishSuccess);
+            } else {
+                preview.textContent = src;
+                finishSuccess();
             }
         } catch (e) {
-            if (window.console && console.error) {
-                if (window.console && console.error) {
-                    console.error('WizSplitView render failed', e && (e.name ? e.name + ': ' + e.message : String(e)));
-                }
-            }
-            state.preview.textContent = src;
-            done();
+            failRender(e);
         }
     }
 
@@ -348,27 +1109,47 @@
             return;
         }
         event.preventDefault();
+        if (state.dragTeardown) {
+            state.dragTeardown();
+        }
         var dragging = true;
         document.documentElement.classList.add('wiz-split-dragging');
         var onMove = function (e) {
             if (!dragging) {
                 return;
             }
+            var width = window.innerWidth;
+            if (!(width > 0)) {
+                return;
+            }
             var left = e.clientX;
-            var maxLeft = window.innerWidth * MAX_RATIO;
-            var minLeft = window.innerWidth * MIN_RATIO;
+            var maxLeft = width * MAX_RATIO;
+            var minLeft = width * MIN_RATIO;
             left = Math.max(minLeft, Math.min(maxLeft, left));
-            applyRatio(left / window.innerWidth);
+            var ratio = left / width;
+            if (!isFinite(ratio)) {
+                return;
+            }
+            applyRatio(ratio);
             e.preventDefault();
         };
-        var onUp = function () {
+        var teardown = function () {
+            if (!dragging) {
+                return;
+            }
             dragging = false;
             document.documentElement.classList.remove('wiz-split-dragging');
             document.removeEventListener('mousemove', onMove, true);
-            document.removeEventListener('mouseup', onUp, true);
+            document.removeEventListener('mouseup', teardown, true);
+            window.removeEventListener('blur', teardown, true);
+            if (state.dragTeardown === teardown) {
+                state.dragTeardown = null;
+            }
         };
         document.addEventListener('mousemove', onMove, true);
-        document.addEventListener('mouseup', onUp, true);
+        document.addEventListener('mouseup', teardown, true);
+        window.addEventListener('blur', teardown, true);
+        state.dragTeardown = teardown;
     }
 
     function onDividerKeyDown(event) {
@@ -386,12 +1167,23 @@
         if (!state.active || !state.preview) {
             return;
         }
+        var preview = state.preview;
         var se = sourceScroller();
         var srcMax = Math.max(0, se.scrollHeight - se.clientHeight);
-        var dstMax = Math.max(1, state.preview.scrollHeight - state.preview.clientHeight);
-        var rect = state.preview.getBoundingClientRect();
-        var y = event.clientY - rect.top + state.preview.scrollTop;
-        var ratio = Math.max(0, Math.min(1, y / dstMax));
+        var rect = preview.getBoundingClientRect();
+        var y = event.clientY - rect.top + preview.scrollTop;
+        // Map by content height rather than scrollable overflow: a short
+        // document has no overflow, yet clicking remains meaningful.
+        var contentHeight = Math.max(1, preview.scrollHeight);
+        var ratio = Math.max(0, Math.min(1, y / contentHeight));
+        if (state.compact && state.compactPreview) {
+            state.compactPreview = false;
+            document.documentElement.classList.remove('wiz-split-compact-preview');
+            if (state.compactButton) {
+                state.compactButton.textContent = '预览';
+            }
+        }
+        state.lastPreviewSync = Date.now();
         window.scrollTo(0, ratio * srcMax);
         try {
             if (window.WizEditor && typeof window.WizEditor.focus === 'function') {
@@ -412,9 +1204,19 @@
                 if (href.charAt(0) === '#') {
                     event.preventDefault();
                     var target = null;
+                    var id = href.slice(1);
                     try {
-                        target = state.preview.querySelector(href);
+                        id = decodeURIComponent(id);
                     } catch (e) {}
+                    if (id) {
+                        var candidates = state.preview.querySelectorAll('[id], [name]');
+                        for (var i = 0; i < candidates.length; i++) {
+                            if (candidates[i].id === id || candidates[i].getAttribute('name') === id) {
+                                target = candidates[i];
+                                break;
+                            }
+                        }
+                    }
                     if (target && target.scrollIntoView) {
                         target.scrollIntoView({ block: 'start' });
                     }
@@ -433,7 +1235,8 @@
         createElements();
 
         var rootStyle = document.documentElement.style;
-        var bodyStyle = window.getComputedStyle ? window.getComputedStyle(document.body) : null;
+        var bodyEl = document.body || document.documentElement;
+        var bodyStyle = (window.getComputedStyle && bodyEl) ? window.getComputedStyle(bodyEl) : null;
         if (bodyStyle) {
             var bg = bodyStyle.backgroundColor;
             if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
@@ -481,7 +1284,7 @@
 
         if (window.MutationObserver && document.body) {
             state.observer = new MutationObserver(function () {
-                if (state.active && !state.rendering) {
+                if (state.active && !state.rendering && !state.saving && !state.saveToken) {
                     scheduleRender();
                 }
             });
@@ -521,6 +1324,9 @@
 
     function start() {
         ensureEscapeHandler();
+        if (state.saveToken || state.saving) {
+            return;
+        }
         if (state.active && state.root && document.getElementById(ROOT_ID) === state.root) {
             scheduleRender();
             return;
@@ -541,10 +1347,14 @@
             }
         } catch (e) {}
         state.active = true;
+        state.renderSeq += 1;
         state.ratio = Math.max(MIN_RATIO, Math.min(MAX_RATIO, saved));
         state.lastSrc = null;
         state.rendered = false;
         state.rendering = false;
+        state.renderingSrc = null;
+        state.renderFailed = false;
+        state.renderFailures = 0;
         document.documentElement.classList.add('wiz-split-active');
         document.documentElement.style.setProperty('--wiz-split-left', (state.ratio * 100).toFixed(2) + '%');
         state.compact = false;
@@ -561,16 +1371,40 @@
             return;
         }
         state.active = false;
+        state.renderSeq += 1;
         state.rendered = false;
         state.lastSrc = null;
         state.rendering = false;
+        state.renderingSrc = null;
+        state.renderFailed = false;
         state.compact = false;
         state.compactPreview = false;
-        document.documentElement.classList.remove('wiz-split-active');
-        document.documentElement.classList.remove('wiz-split-compact');
-        document.documentElement.classList.remove('wiz-split-compact-preview');
-        document.documentElement.classList.remove('wiz-split-dragging');
+        if (state.dragTeardown) {
+            var teardown = state.dragTeardown;
+            state.dragTeardown = null;
+            try {
+                teardown();
+            } catch (e) {}
+        }
+        var html = document.documentElement;
+        removeSplitClasses(html);
+        removeSplitStyleProps(html);
+        if (!html.getAttribute('class')) {
+            html.removeAttribute('class');
+        }
+        var wasSaving = !!(state.saveToken || state.saving);
         removeElementsAndListeners();
+        if (wasSaving) {
+            // A save was in progress; endSave must not re-attach UI that was
+            // explicitly stopped.
+            state.saveToken = null;
+            state.saving = false;
+        } else {
+            var style = document.getElementById(STYLE_ID);
+            if (style && style.parentNode) {
+                style.parentNode.removeChild(style);
+            }
+        }
     }
 
     function refresh() {
@@ -579,13 +1413,8 @@
         }
     }
 
-    var SPLIT_STYLE_PROPS = ['--wiz-split-left', '--wiz-split-bg', '--wiz-split-color', '--wiz-split-border'];
-
     function beginSave() {
-        if (!state.active) {
-            return null;
-        }
-        if (state.saveToken) {
+        if (!state.active || state.saveToken || state.saving) {
             return null;
         }
         var root = document.getElementById(ROOT_ID);
@@ -602,22 +1431,6 @@
             extras.push({ node: node, parent: node.parentNode, next: node.nextSibling });
             node.parentNode.removeChild(node);
         }
-        // MathJax injects styles and hidden helper nodes into the shared document.
-        var headStyles = document.head ? document.head.querySelectorAll('style') : [];
-        for (var hi = 0; hi < headStyles.length; hi++) {
-            var hs = headStyles[hi];
-            if (!hs.id && /MathJax|MJX_/.test(hs.textContent || '')) {
-                detachForSave(hs);
-            }
-        }
-        // Snapshot live collection before removing nodes.
-        var bodyChildren = document.body ? Array.prototype.slice.call(document.body.children) : [];
-        for (var bi = 0; bi < bodyChildren.length; bi++) {
-            var be = bodyChildren[bi];
-            if (/^MathJax/.test(be.id || '') || (be.querySelector && be.querySelector('#MathJax_SVG_glyphs'))) {
-                detachForSave(be);
-            }
-        }
         var token = {
             root: root,
             parent: root.parentNode,
@@ -630,64 +1443,124 @@
             previewScrollTop: previewScrollTop,
             extras: extras
         };
+        state.saving = true;
         state.saveToken = token;
-        root.parentNode.removeChild(root);
-        if (style && style.parentNode) {
-            style.parentNode.removeChild(style);
-        }
-        document.documentElement.classList.remove('wiz-split-active', 'wiz-split-compact', 'wiz-split-compact-preview', 'wiz-split-dragging');
-        if (!document.documentElement.getAttribute('class')) {
-            document.documentElement.removeAttribute('class');
-        }
-        for (var i = 0; i < SPLIT_STYLE_PROPS.length; i++) {
-            document.documentElement.style.removeProperty(SPLIT_STYLE_PROPS[i]);
-        }
-        if (!document.documentElement.getAttribute('style')) {
-            document.documentElement.removeAttribute('style');
+        try {
+            // MathJax injects styles and hidden helper nodes into the shared document.
+            var mathNodes = collectMathJaxNodes(document);
+            for (var mi = 0; mi < mathNodes.length; mi++) {
+                var mn = mathNodes[mi];
+                if (root.contains && root.contains(mn)) {
+                    continue;
+                }
+                detachForSave(mn);
+            }
+            root.parentNode.removeChild(root);
+            if (style && style.parentNode) {
+                style.parentNode.removeChild(style);
+            }
+            var html = document.documentElement;
+            removeSplitClasses(html);
+            if (!html.getAttribute('class')) {
+                html.removeAttribute('class');
+            }
+            removeSplitStyleProps(html);
+        } catch (e) {
+            endSave(token);
+            throw e;
         }
         return token;
+    }
+
+    function restoreNode(parent, node, next) {
+        if (!parent || !node || node.parentNode === parent) {
+            return;
+        }
+        if (parent !== document.documentElement && parent !== document.body &&
+            parent !== document.head && !document.documentElement.contains(parent)) {
+            return;
+        }
+        var anchor = (next && next.parentNode === parent) ? next : null;
+        try {
+            parent.insertBefore(node, anchor);
+        } catch (e) {
+            try {
+                parent.appendChild(node);
+            } catch (e2) {}
+        }
     }
 
     function endSave(token) {
         if (!token) {
             return;
         }
-        if (token.htmlClass) {
-            document.documentElement.setAttribute('class', token.htmlClass);
-        } else {
-            document.documentElement.removeAttribute('class');
+        try {
+            var html = document.documentElement;
+            if (state.active) {
+                if (token.htmlClass) {
+                    html.setAttribute('class', token.htmlClass);
+                } else {
+                    html.removeAttribute('class');
+                }
+                if (token.htmlStyle !== null) {
+                    html.setAttribute('style', token.htmlStyle);
+                } else {
+                    html.removeAttribute('style');
+                }
+                restoreNode(token.parent, token.root, token.next);
+                restoreNode(token.styleParent, token.style, token.styleNext);
+            }
+            // Always restore shared document nodes (for example MathJax styles
+            // and helper elements), even when stop() switched the note away
+            // while a save was in progress. Restore in reverse order: a
+            // detached node's saved `next` may itself be another detached
+            // sibling.
+            for (var ei = token.extras.length - 1; ei >= 0; ei--) {
+                var extra = token.extras[ei];
+                restoreNode(extra.parent, extra.node, extra.next);
+            }
+            if (state.active && state.preview && token.previewScrollTop !== undefined) {
+                state.preview.scrollTop = token.previewScrollTop;
+            }
+        } finally {
+            if (state.saveToken === token) {
+                state.saveToken = null;
+            }
+            state.saving = false;
         }
-        if (token.htmlStyle !== null) {
-            document.documentElement.setAttribute('style', token.htmlStyle);
-        } else {
-            document.documentElement.removeAttribute('style');
-        }
-        if (token.parent && token.root) {
-            token.parent.insertBefore(token.root, token.next);
-        }
-        if (token.style && token.styleParent) {
-            token.styleParent.insertBefore(token.style, token.styleNext);
-        }
-        // Restore in reverse order: a detached node's saved `next` may itself
-        // be another detached sibling (e.g. several MathJax styles in a row).
-        for (var ei = token.extras.length - 1; ei >= 0; ei--) {
-            var extra = token.extras[ei];
-            if (extra.parent) {
-                // The serializer may replace children while producing HTML, so the
-                // saved next sibling can be stale. Fall back safely in that case.
-                var anchor = extra.next && extra.next.parentNode === extra.parent ? extra.next : null;
-                try {
-                    extra.parent.insertBefore(extra.node, anchor);
-                } catch (e) {
-                    extra.parent.appendChild(extra.node);
+    }
+
+    function removeSplitUiFromDoc(doc) {
+        var selectors = [
+            '#' + ROOT_ID, '#' + STYLE_ID, '#' + PREVIEW_ID,
+            '#' + DIVIDER_ID, '#' + COMPACT_BUTTON_ID, '[data-wiz-split-ui]'
+        ];
+        for (var i = 0; i < selectors.length; i++) {
+            var list = doc.querySelectorAll(selectors[i]);
+            for (var j = list.length - 1; j >= 0; j--) {
+                if (list[j].parentNode) {
+                    list[j].parentNode.removeChild(list[j]);
                 }
             }
         }
-        if (state.saveToken === token) {
-            state.saveToken = null;
-        }
-        if (state.preview && token.previewScrollTop !== undefined) {
-            state.preview.scrollTop = token.previewScrollTop;
+        var html = doc.documentElement;
+        if (html) {
+            if (html.classList) {
+                for (var k = 0; k < SPLIT_CLASSES.length; k++) {
+                    html.classList.remove(SPLIT_CLASSES[k]);
+                }
+            }
+            if (html.style) {
+                for (var s = 0; s < SPLIT_STYLE_PROPS.length; s++) {
+                    html.style.removeProperty(SPLIT_STYLE_PROPS[s]);
+                }
+            }
+            if (!html.getAttribute('class')) {
+                html.removeAttribute('class');
+            }
+            if (!html.getAttribute('style')) {
+                html.removeAttribute('style');
+            }
         }
     }
 
@@ -700,27 +1573,8 @@
             if (!doc || !doc.documentElement || !doc.head || !doc.body) {
                 return html;
             }
-            var nodes = [];
-            Array.prototype.forEach.call(doc.head.querySelectorAll('style'), function (s) {
-                if (!s.id && /MathJax|MJX_/.test(s.textContent || '')) {
-                    nodes.push(s);
-                }
-            });
-            Array.prototype.forEach.call(doc.body.querySelectorAll('[id^="MathJax"], #MathJax_SVG_glyphs'), function (n) {
-                var victim = n;
-                var p = n.parentElement;
-                while (p && p !== doc.body && p.tagName === 'DIV' && !(p.textContent || '').trim()) {
-                    victim = p;
-                    p = p.parentElement;
-                }
-                nodes.push(victim);
-            });
-            for (var i = 0; i < nodes.length; i++) {
-                var n = nodes[i];
-                if (n.parentNode) {
-                    n.parentNode.removeChild(n);
-                }
-            }
+            removeSplitUiFromDoc(doc);
+            removeMathJaxNodes(doc);
             var prefix = (html.match(/^\s*<!doctype[^>]*>/i) || ['<!DOCTYPE HTML>'])[0];
             return prefix + doc.documentElement.outerHTML;
         } catch (e) {
@@ -730,7 +1584,8 @@
 
     // Esc from the editing area returns Markdown notes to reading mode.
     function onEscapeKey(event) {
-        if (event.key !== 'Escape' || event.defaultPrevented || event.altKey ||
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing ||
+            event.keyCode === 229 || event.altKey ||
             event.ctrlKey || event.metaKey || event.shiftKey)
             return;
         if (!document.body || !document.body.classList.contains('wiz-editing'))
@@ -747,7 +1602,240 @@
     // listeners, so install this listener again after every document rewrite.
     function ensureEscapeHandler() {
         if (window && window.addEventListener)
-            window.addEventListener('keydown', onEscapeKey, true);
+            window.addEventListener('keydown', onEscapeKey, false);
+        ensurePasteHandler();
+    }
+
+    function isImageClipboard(data) {
+        if (!data) {
+            return false;
+        }
+        var i;
+        var files = data.files || [];
+        for (i = 0; i < files.length; i++) {
+            var file = files[i];
+            if (file && (/^image\//i.test(file.type || '') ||
+                         /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name || ''))) {
+                return true;
+            }
+        }
+        var items = data.items || [];
+        for (i = 0; i < items.length; i++) {
+            var item = items[i];
+            if (item && /^image\//i.test(item.type || '')) {
+                return true;
+            }
+        }
+        var types = [];
+        try {
+            types = Array.prototype.slice.call(data.types || []);
+        } catch (e) {
+            types = [];
+        }
+        if (types.indexOf('text/uri-list') >= 0) {
+            try {
+                var uriList = data.getData('text/uri-list') || '';
+                if (/(^|\r?\n)file:\/\/[^\r\n]*\.(png|jpe?g|gif|webp|bmp|svg)([\?#\r\n]|$)/i.test(uriList)) {
+                    return true;
+                }
+            } catch (e2) {}
+        }
+        return false;
+    }
+
+    // In Markdown editing modes, Ctrl+V of an image must not reach the
+    // bundled editor's fallback: it asks WizQtEditor to save the image but
+    // does not cancel the browser's default paste, which duplicates the
+    // image as a data-URI <img>. Cancel the event in capture phase and call
+    // the C++ paste bridge ourselves; WizDocumentWebView::onPasteCommand saves
+    // the image into index_files/ and inserts a Markdown reference.
+    function onPasteImage(event) {
+        if (!window.__wizMarkdownEditing) {
+            return;
+        }
+        var body = document.body;
+        if (!body || !body.classList.contains('wiz-editing') || !body.isContentEditable) {
+            return;
+        }
+        var target = event.target;
+        if (target && target !== body && !body.contains(target)) {
+            return;
+        }
+        var tag = target && target.tagName ? String(target.tagName).toLowerCase() : '';
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+            return;
+        }
+        if (!isImageClipboard(event.clipboardData)) {
+            return;
+        }
+        var qtEditor = window.WizQtEditor;
+        if (!qtEditor || typeof qtEditor.doPaste !== 'function') {
+            return;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        try {
+            var result = qtEditor.doPaste();
+            if (result && typeof result.catch === 'function') {
+                result.catch(function () {});
+            }
+        } catch (e) {}
+    }
+
+    // document.open() replaces the document and drops its listeners, so call
+    // this again whenever the editor document is (re)initialized. Registering
+    // the same function/capture pair twice is a no-op.
+    function ensurePasteHandler() {
+        if (typeof document !== 'undefined' && document.addEventListener)
+            document.addEventListener('paste', onPasteImage, true);
+    }
+
+    function insertionRangeInEditor(body) {
+        if (!window.getSelection) {
+            return null;
+        }
+        var sel = window.getSelection();
+        if (!sel || sel.rangeCount <= 0) {
+            return null;
+        }
+        var range = sel.getRangeAt(0);
+        var node = range.commonAncestorContainer;
+        var preview = state.preview;
+        if (preview && (node === preview || preview.contains(node))) {
+            return null;
+        }
+        if (body !== node && !body.contains(node)) {
+            return null;
+        }
+        return range;
+    }
+
+    // Insert a pasted image reference into the Markdown editor body. C++ saves
+    // the image file under index_files/ and calls this with the relative path.
+    function insertMarkdownImage(relativePath) {
+        var path = String(relativePath || '').replace(/\\/g, '/');
+        if (!path) {
+            return false;
+        }
+        var body = document.body;
+        if (!body) {
+            return false;
+        }
+        var sel = window.getSelection ? window.getSelection() : null;
+        var range = insertionRangeInEditor(body);
+        if (!range) {
+            range = document.createRange();
+            range.selectNodeContents(body);
+            range.collapse(false);
+        }
+        var target = /[\s()<>]/.test(path) ? '<' + path.replace(/>/g, '%3E') + '>' : path;
+        var text = '![](' + target + ')';
+        if (sel) {
+            try {
+                sel.removeAllRanges();
+                sel.addRange(range);
+            } catch (e) {}
+        }
+        var inserted = false;
+        try {
+            inserted = document.execCommand('insertText', false, text);
+        } catch (e) {
+            inserted = false;
+        }
+        if (!inserted) {
+            try {
+                range.deleteContents();
+                var node = document.createTextNode(text);
+                range.insertNode(node);
+                range.setStartAfter(node);
+                range.collapse(true);
+                if (sel) {
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }
+                var event = document.createEvent('Event');
+                event.initEvent('input', true, true);
+                body.dispatchEvent(event);
+                inserted = true;
+            } catch (e2) {
+                inserted = false;
+            }
+        }
+        if (inserted) {
+            try {
+                var inputEvent = document.createEvent('Event');
+                inputEvent.initEvent('input', true, true);
+                body.dispatchEvent(inputEvent);
+            } catch (e3) {}
+            scheduleRender();
+        }
+        return inserted;
+    }
+
+    // WizEditor switches from the Markdown reader back to the editor with
+    // document.open()/write(), which replaces the whole DOM. MathJax 2 keeps
+    // references to nodes and styles it injected into the previous document;
+    // preserve those nodes around the rewrite so the next Typeset still works.
+    function preserveMathJaxAround(rewrite) {
+        var mj = window.MathJax;
+        if (!mj || !mj.Hub || !mj.Hub.outputJax) {
+            rewrite();
+            return;
+        }
+        var styles = [];
+        var hidden = null;
+        var message = null;
+        var oldHead = document.head || document.getElementsByTagName('head')[0];
+        var allStyles = oldHead ? oldHead.querySelectorAll('style') : [];
+        for (var i = 0; i < allStyles.length; i++) {
+            var style = allStyles[i];
+            if (/MathJax|MJX|mjx-/.test(style.textContent || '')) {
+                styles.push(style);
+                if (style.parentNode)
+                    style.parentNode.removeChild(style);
+            }
+        }
+        try {
+            var outputJax = mj.Hub.outputJax['jax/mml'];
+            for (var j = 0; outputJax && j < outputJax.length; j++) {
+                var hd = outputJax[j] && outputJax[j].hiddenDiv;
+                if (hd && hd.parentNode) {
+                    hidden = hd.parentNode;
+                    break;
+                }
+            }
+        } catch (e) {
+            hidden = null;
+        }
+        if (hidden && hidden.parentNode)
+            hidden.parentNode.removeChild(hidden);
+        message = document.getElementById('MathJax_Message');
+        if (message && message.parentNode)
+            message.parentNode.removeChild(message);
+        rewrite();
+        var newHead = document.head || document.getElementsByTagName('head')[0];
+        if (newHead) {
+            var existingStyles = {};
+            var headStyles = newHead.querySelectorAll('style');
+            for (var h = 0; h < headStyles.length; h++) {
+                if (headStyles[h].textContent)
+                    existingStyles[headStyles[h].textContent] = true;
+            }
+            for (var k = 0; k < styles.length; k++) {
+                var styleText = styles[k].textContent || '';
+                if (styleText && existingStyles[styleText])
+                    continue;
+                if (styleText)
+                    existingStyles[styleText] = true;
+                newHead.appendChild(styles[k]);
+            }
+        }
+        if (mj.Ajax)
+            mj.Ajax.head = newHead;
+        if (hidden && document.body)
+            document.body.insertBefore(hidden, document.body.firstChild);
+        if (message && document.body)
+            document.body.appendChild(message);
     }
 
     ensureEscapeHandler();
@@ -761,6 +1849,8 @@
         endSave: endSave,
         sanitizeSavedHtml: sanitizeSavedHtml,
         ensureEscapeHandler: ensureEscapeHandler,
+        preserveMathJaxAround: preserveMathJaxAround,
+        insertMarkdownImage: insertMarkdownImage,
         isActive: function () { return state.active; }
     };
 })();

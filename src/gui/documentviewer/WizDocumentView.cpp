@@ -432,7 +432,10 @@ void WizDocumentView::initStat(const WIZDOCUMENTDATA& data, bool forceEdit)
     if (!m_bLocked) {
         if (WizIsMarkdownNote(data)) {
             if (forceEdit) {
-                m_editorMode = modeEditor;
+                // New Markdown notes start in split view, while an existing
+                // note explicitly opened for editing keeps source mode.
+                const qint64 seconds = data.tCreated.secsTo(QDateTime::currentDateTime());
+                m_editorMode = (seconds >= 0 && seconds <= 1) ? modeSplit : modeEditor;
             } else {
                 const QString saved = m_userSettings.get("MarkdownViewMode", data.strGUID);
                 if (saved == "editor") {
@@ -557,7 +560,10 @@ void WizDocumentView::reviewCurrentNote()
 {
     Q_ASSERT(!m_note.strGUID.isEmpty());
 
-    initStat(m_note, m_editorMode == modeEditor);
+    const bool preserveSplit = (m_editorMode == modeSplit);
+    initStat(m_note, isEditing());
+    if (preserveSplit && !m_bLocked && WizIsMarkdownNote(m_note))
+        m_editorMode = modeSplit;
 
     // download document if not exist
     WizDatabase& db = m_dbMgr.db(m_note.strKbGUID);
@@ -599,15 +605,20 @@ void WizDocumentView::setEditorMode(WizEditorMode mode)
     if (m_bLocked)
         return;
 
+    // Split view is only meaningful for Markdown notes.
+    if (mode == modeSplit && !WizIsMarkdownNote(m_note))
+        mode = modeEditor;
+
     if (m_editorMode == mode)
         return;
 
     bool edit = mode != modeReader;
     bool read = !edit;
+    const bool wasEditing = (m_editorMode != modeReader);
 
     // 检查文档的团队编辑状态
     bool isGroupNote = m_dbMgr.db(m_note.strKbGUID).isGroup();
-    if (edit && isGroupNote)
+    if (edit && isGroupNote && !wasEditing)
     {
         m_title->startEditButtonAnimation();
         if (!checkDocumentEditable(false))
@@ -656,11 +667,13 @@ void WizDocumentView::setEditorMode(WizEditorMode mode)
     {
         if (edit)
         {
-            sendDocumentEditingStatus();
+            if (!wasEditing)
+                sendDocumentEditingStatus();
         }
         else
         {
-            stopDocumentEditingStatus();
+            if (wasEditing)
+                stopDocumentEditingStatus();
             startCheckDocumentEditStatus();
         }
     }
@@ -949,7 +962,7 @@ void WizDocumentView::on_download_finished(const WIZOBJECTDATA &data, bool bSucc
         return;
     }
 
-    if (isEditing())
+    if (m_noteLoaded && isEditing())
         return;
 
 

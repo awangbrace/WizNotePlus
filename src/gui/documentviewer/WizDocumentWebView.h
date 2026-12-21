@@ -171,6 +171,8 @@ private:
 
     void tryResetTitle();
     bool onPasteCommand();
+    bool isMarkdownEditing() const;
+    void insertMarkdownImage(const QString& strRelativePath);
 
     bool isInternalUrl(const QUrl& url);
     void viewDocumentByUrl(const QString& strUrl);
@@ -202,6 +204,7 @@ private:
 
     QTimer m_timerAutoSave;
     WizEditorMode m_currentEditorMode;
+    quint64 m_editorGeneration;
     bool m_bNewNote;
     bool m_bNewNoteTitleInited;
 

@@ -7,6 +7,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QString>
 #include <QRegExp>
 #include <QAction>
@@ -146,6 +149,8 @@ WizDocumentWebView::WizDocumentWebView(WizExplorerApp& app, QWidget* parent)
     : AbstractDocumentEditor(parent)
     , m_app(app)
     , m_dbMgr(app.databaseManager())
+    , m_currentEditorMode(modeReader)
+    , m_editorGeneration(0)
     , m_bNewNote(false)
     , m_bNewNoteTitleInited(false)
     , m_bContentsChanged(false)
@@ -233,6 +238,67 @@ WizDocumentWebViewPage* WizDocumentWebView::getPage() {
     return qobject_cast<WizDocumentWebViewPage*>(page());
 }
 
+static QString wizCopyMarkdownImageFile(const QString& strSourceFile, const QString& strResourcePath)
+{
+    QFileInfo info(strSourceFile);
+    if (!info.exists() || !info.isFile() || info.size() <= 0)
+        return QString();
+
+    QString strExt = info.suffix().toLower();
+    if (strExt.isEmpty())
+        strExt = "png";
+    const QString strFileName = WizGenGUIDLowerCaseLetterOnly() + "." + strExt;
+    const QString strDestFile = strResourcePath + strFileName;
+    if (!QFile::copy(strSourceFile, strDestFile))
+    {
+        TOLOG1("ERROR: Can't copy markdown pasted image to file: %1", strDestFile);
+        return QString();
+    }
+    QFile::setPermissions(strDestFile,
+                          QFile::ReadOwner | QFile::WriteOwner |
+                          QFile::ReadUser | QFile::WriteUser |
+                          QFile::ReadGroup | QFile::ReadOther);
+    return QString("index_files/") + strFileName;
+}
+
+static QString wizSaveClipboardImageToResources(const QImage& image, const QString& strResourcePath)
+{
+    if (image.isNull())
+        return QString();
+    const QString strFileName = WizGenGUIDLowerCaseLetterOnly() + ".png";
+    const QString strDestFile = strResourcePath + strFileName;
+    if (!image.save(strDestFile))
+    {
+        TOLOG1("ERROR: Can't save clipboard image to file: %1", strDestFile);
+        return QString();
+    }
+    return QString("index_files/") + strFileName;
+}
+
+bool WizDocumentWebView::isMarkdownEditing() const
+{
+    WizDocumentView* documentView = view();
+    return documentView && WizIsMarkdownNote(documentView->note()) &&
+            (m_currentEditorMode == modeEditor || m_currentEditorMode == modeSplit);
+}
+
+void WizDocumentWebView::insertMarkdownImage(const QString& strRelativePath)
+{
+    if (strRelativePath.isEmpty())
+        return;
+
+    QJsonArray args;
+    args.append(strRelativePath);
+    const QString strJson = QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
+    const QString strScript = QString(
+                "window.WizSplitView && typeof WizSplitView.insertMarkdownImage === 'function' && "
+                "WizSplitView.insertMarkdownImage((%1)[0]);").arg(strJson);
+    page()->runJavaScript(strScript, [this](const QVariant& vInserted) {
+        if (vInserted.toBool())
+            setModified(true);
+    });
+}
+
 bool WizDocumentWebView::onPasteCommand()
 {
     QClipboard* clip = QApplication::clipboard();
@@ -241,6 +307,7 @@ bool WizDocumentWebView::onPasteCommand()
     if (isEditing())
     {
         const QMimeData *mimeData = clip->mimeData();
+        const bool markdownEditing = isMarkdownEditing();
         qDebug() << "Clipboard MIME Data has formats: " << mimeData->formats();
         // On MacOS: copying files will result in "text/uri-list", "text/plain", "application/x-qt-image" formats.
         // So, we should test `hasUrls()` before `hasImage()`.
@@ -251,12 +318,45 @@ bool WizDocumentWebView::onPasteCommand()
             QList<QUrl>::const_iterator it;
             for (it = urls.constBegin(); it != urls.constEnd(); it++) {
                 QUrl url = *it;
+                if (markdownEditing && url.isLocalFile())
+                {
+                    QString strFileName = url.toLocalFile();
+#ifdef Q_OS_MAC
+                    if (wizIsYosemiteFilePath(strFileName))
+                    {
+                        strFileName = wizConvertYosemiteFilePathToNormalPath(strFileName);
+                    }
+#endif
+                    QFileInfo info(strFileName);
+                    QList<QByteArray> imageFormats = QImageReader::supportedImageFormats();
+                    if (info.exists() && info.isFile() && info.size() > 0 &&
+                        imageFormats.contains(info.suffix().toLower().toUtf8()))
+                    {
+                        const QString strRelativePath =
+                                wizCopyMarkdownImageFile(strFileName, noteResourcesPath());
+                        if (!strRelativePath.isEmpty())
+                        {
+                            insertMarkdownImage(strRelativePath);
+                            nAccepted++;
+                        }
+                        continue;
+                    }
+                }
                 if (acceptUrlAsAttachment(url))
                     nAccepted++;
             }
 
             return nAccepted > 0;
         } else if (mimeData->hasImage()) {
+            if (markdownEditing)
+            {
+                const QString strRelativePath =
+                        wizSaveClipboardImageToResources(clip->image(), noteResourcesPath());
+                if (strRelativePath.isEmpty())
+                    return false;
+                insertMarkdownImage(strRelativePath);
+                return true;
+            }
             // save clipboard image to
             QString strImagePath = noteResourcesPath();
             CString strFileName = strImagePath + WizIntToStr(WizGetTickCount()) + ".png";
@@ -815,13 +915,9 @@ void WizDocumentWebView::viewDocument(const WIZDOCUMENTDATA& doc, WizEditorMode 
     qint64 seconds = doc.tCreated.secsTo(QDateTime::currentDateTime());
     m_bNewNote = (seconds >= 0 && seconds <= 1) ? true : false;
     m_bNewNoteTitleInited = m_bNewNote ? false : true;
+    ++m_editorGeneration;
     //
     setModified(false);
-
-    if (m_bNewNote)
-    {
-        editorMode = WizIsMarkdownNote(doc) ? modeSplit : modeEditor;
-    }
 
     // ask extract and load
     Q_EMIT loadDocumentRequested(doc, editorMode);
@@ -932,19 +1028,28 @@ void WizDocumentWebView::editorFocus()
  */
 void WizDocumentWebView::enableEditor(WizEditorMode mode)
 {
+    const QString markdownFlag =
+            QString("window.__wizMarkdownEditing=%1;")
+                    .arg((mode != modeReader && view() && WizIsMarkdownNote(view()->note()))
+                                 ? "true" : "false");
     if (mode != modeReader)
     {
         if (mode == modeSplit)
-            page()->runJavaScript("WizEditor.on(function(){if(window.WizSplitView) WizSplitView.start();});"
+            page()->runJavaScript(markdownFlag +
+                                  "window.__wizSplitModeTarget='split';"
+                                  "WizEditor.on(function(){if(window.__wizSplitModeTarget==='split'&&window.WizSplitView) WizSplitView.start();});"
                                   "if(window.WizSplitView) WizSplitView.start();");
         else
-            page()->runJavaScript("WizEditor.on(function(){if(window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
+            page()->runJavaScript(markdownFlag +
+                                  "window.__wizSplitModeTarget='editor';"
+                                  "WizEditor.on(function(){if(window.__wizSplitModeTarget==='editor'&&window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
                                   "if(window.WizSplitView){WizSplitView.ensureEscapeHandler();WizSplitView.stop();}");
         setFocus();
     }
     else
     {
-        QString code = QString("if(window.WizSplitView) WizSplitView.stop();"
+        QString code = markdownFlag + QString("window.__wizSplitModeTarget='reader';"
+                               "if(window.WizSplitView) WizSplitView.stop();"
                                "WizEditor.off({reader: {type:'%1'}});").arg(getNoteType());
         //
         page()->runJavaScript(code);
@@ -1145,8 +1250,10 @@ void WizDocumentWebView::onEditorLoadFinished(bool ok)
     //
     QString noteType = getNoteType();
     QString keywords = getHighlightKeywords();
+    const bool markdownEditing = isEditing() && WizIsMarkdownNote(doc);
     // Initialize rich text editor
     QString strCode = "(async function(){\n";
+    strCode += QString("window.__wizMarkdownEditing=%1;").arg(markdownEditing ? "true" : "false");
     strCode += WizFormatString6("await WizEditorInit(\"%1\", \"%2\", \"%3\", \"%4\", %5, \"%6\", false);",
                                        editorPath, lang, userGUID, userAlias,
                                        ignoreTable ? "true" : "false",
@@ -1154,13 +1261,16 @@ void WizDocumentWebView::onEditorLoadFinished(bool ok)
     if (isEditing()) {
         // Open rich text editor when doc is in edit mode
         if (m_currentEditorMode == modeSplit)
-            strCode += "WizEditor.on(function(){if(window.WizSplitView) WizSplitView.start();});"
+            strCode += "window.__wizSplitModeTarget='split';"
+                       "WizEditor.on(function(){if(window.__wizSplitModeTarget==='split'&&window.WizSplitView) WizSplitView.start();});"
                        "if(window.WizSplitView) WizSplitView.start();";
         else
-            strCode += "WizEditor.on(function(){if(window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
+            strCode += "window.__wizSplitModeTarget='editor';"
+                       "WizEditor.on(function(){if(window.__wizSplitModeTarget==='editor'&&window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
                        "if(window.WizSplitView){WizSplitView.ensureEscapeHandler();WizSplitView.stop();}";
     } else {
-        strCode += "if(window.WizSplitView) WizSplitView.stop();";
+        strCode += "window.__wizSplitModeTarget='reader';"
+                   "if(window.WizSplitView) WizSplitView.stop();";
         // Close rich text editor when doc is in read mode
         if (keywords.isEmpty()) {
             strCode += "WizEditor.off();";
@@ -1438,6 +1548,7 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     QString strHtmlEditorPath = strResourcePath + "files/wizeditor/";
     QString strWebEnginePath = strResourcePath + "files/webengine/";
     QString strSplitJS = QUrl::fromLocalFile(strHtmlEditorPath + "wizSplitView.js").toString();
+    QString strJsYamlJS = QUrl::fromLocalFile(strHtmlEditorPath + "dependency/js-yaml/js-yaml.min.js").toString();
     //
 #ifdef DEBUG_EDITOR
     QString strEditorJS = "http://192.168.1.73:8080/libs/wizEditor/wizEditorForMac.js";
@@ -1453,6 +1564,7 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     files[strWebChannelJS] = "";
     files[strInit] = "";
     files[strSplitJS] = "";
+    files[strJsYamlJS] = "";
     //
     /*
      *
@@ -1592,7 +1704,15 @@ void WizDocumentWebView::loadDocumentInWeb(WizEditorMode editorMode)
             Q_EMIT focusOut();
         }
 
-        view()->titleBar()->setEditorMode(m_currentEditorMode);
+    }
+    // Always sync the title bar: a new note's view mode can be chosen by
+    // WizDocumentView::initStat before the first load request arrives.
+    view()->titleBar()->setEditorMode(m_currentEditorMode);
+
+    if (m_currentEditorMode != modeReader) {
+        m_timerAutoSave.start();
+    } else {
+        m_timerAutoSave.stop();
     }
 
     m_strNoteHtmlFileName = strFileName;
@@ -1612,6 +1732,9 @@ void WizDocumentWebView::onNoteLoadFinished()
 */
 void WizDocumentWebView::setEditorMode(WizEditorMode mode)
 {
+    if (mode == modeSplit && !WizIsMarkdownNote(view()->note()))
+        mode = modeEditor;
+
     if (m_currentEditorMode == mode)
         return;
 
@@ -1631,11 +1754,18 @@ void WizDocumentWebView::setEditorMode(WizEditorMode mode)
     if (!db.documentFromGuid(view()->note().strGUID, docData))
         return;
 
+    const quint64 generation = ++m_editorGeneration;
+    QPointer<WizDocumentWebView> self(this);
+    const QString noteGuid = view()->note().strGUID;
     trySaveDocument(docData, false, [=](const QVariant&){
-        enableEditor(mode);
-        if (editing) {
-            setFocus(Qt::MouseFocusReason);
-            editorFocus();
+        if (!self || generation != self->m_editorGeneration)
+            return;
+        if (!self->view() || self->view()->note().strGUID != noteGuid)
+            return;
+        self->enableEditor(mode);
+        if (mode != modeReader) {
+            self->setFocus(Qt::MouseFocusReason);
+            self->editorFocus();
         }
     });
 
