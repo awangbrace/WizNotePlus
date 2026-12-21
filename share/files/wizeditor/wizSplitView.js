@@ -42,6 +42,7 @@
         rendering: false,
         lastSourceSync: 0,
         lastPreviewSync: 0,
+        scrollAnchors: null,
         handlers: [],
         saveToken: null,
         saving: false,
@@ -342,6 +343,7 @@
     function applyRatio(ratio) {
         ratio = Math.max(MIN_RATIO, Math.min(MAX_RATIO, ratio));
         state.ratio = ratio;
+        invalidateScrollAnchors();
         document.documentElement.style.setProperty('--wiz-split-left', (ratio * 100).toFixed(2) + '%');
         try {
             localStorage.setItem('wizSplitRatio', String(ratio));
@@ -349,6 +351,7 @@
     }
 
     function updateCompact() {
+        invalidateScrollAnchors();
         var compact = window.innerWidth < COMPACT_WIDTH;
         state.compact = compact;
         document.documentElement.classList.toggle('wiz-split-compact', compact);
@@ -368,6 +371,7 @@
             return;
         }
         state.compactPreview = !state.compactPreview;
+        invalidateScrollAnchors();
         document.documentElement.classList.toggle('wiz-split-compact-preview', state.compactPreview);
         if (state.compactButton) {
             state.compactButton.textContent = state.compactPreview ? '返回编辑' : '预览';
@@ -859,6 +863,7 @@
                     item.container.innerHTML = svg;
                     item.container.removeAttribute('aria-busy');
                     item.container.className = MERMAID_CONTAINER_CLASS + ' wiz-mermaid-rendered';
+                    invalidateScrollAnchors();
                     next();
                 }).catch(function (err) {
                     cleanupMermaidTempNodes(id);
@@ -868,6 +873,7 @@
                     if (item.container.isConnected) {
                         showMermaidError(item.container, item.code, err && err.message ? err.message : String(err));
                     }
+                    invalidateScrollAnchors();
                     next();
                 });
             }
@@ -1009,6 +1015,7 @@
             state.rendered = true;
             state.renderFailures = 0;
             if (state.active && state.preview) {
+                invalidateScrollAnchors();
                 try {
                     applyPreviewDecorations(preview, prepared, seq);
                 } catch (e) {
@@ -1037,6 +1044,7 @@
                 console.error('WizSplitView render failed', err && (err.name ? err.name + ': ' + err.message : String(err)));
             }
             if (state.preview) {
+                invalidateScrollAnchors();
                 state.preview.textContent = src;
             }
             if (state.active && state.renderFailures < 4) {
@@ -1065,6 +1073,202 @@
         }
     }
 
+    function invalidateScrollAnchors() {
+        state.scrollAnchors = null;
+    }
+
+    function scrollTextKey(text) {
+        return String(text === null || text === undefined ? '' : text)
+            .replace(/\u00a0/g, ' ')
+            .replace(/[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff`~!@#$%^&*()\-_=+\[\]{}\\|;:'",.<>/?]/g, '')
+            .toLowerCase();
+    }
+
+    function stripMarkdownLinePrefixes(line) {
+        var text = String(line === null || line === undefined ? '' : line).replace(/\u00a0/g, ' ');
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var next = text.replace(/^\s*(?:>\s*|#{1,6}\s+|\d+[.)]\s+|[-*+]\s+|\[[ xX]\]\s*)/, '');
+            if (next !== text) {
+                text = next;
+                changed = true;
+            }
+        }
+        return text;
+    }
+
+    function getSourceLineElements() {
+        var out = [];
+        if (!document.body || !document.body.children) {
+            return out;
+        }
+        var kids = document.body.children;
+        for (var i = 0; i < kids.length; i++) {
+            var el = kids[i];
+            var tag = el.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'NOSCRIPT' ||
+                el.hasAttribute('data-wiz-split-ui')) {
+                continue;
+            }
+            out.push(el);
+        }
+        return out;
+    }
+
+    function hasPreviewFrontmatter(preview) {
+        if (!preview || !preview.children) {
+            return false;
+        }
+        for (var i = 0; i < preview.children.length; i++) {
+            var cls = preview.children[i].className || '';
+            if ((' ' + cls + ' ').indexOf(' ' + FRONTMATTER_BAR_CLASS + ' ') >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function findSourceFrontmatterEnd(lines) {
+        var start = 0;
+        while (start < lines.length && /^[ \t]*$/.test(lines[start])) {
+            start++;
+        }
+        if (start >= lines.length || !/^---[ \t]*$/.test(lines[start])) {
+            return -1;
+        }
+        for (var i = start + 1; i < lines.length; i++) {
+            if (/^(---|\.\.\.)[ \t]*$/.test(lines[i])) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    function appendScrollAnchor(anchors, src, prev, srcMax, dstMax) {
+        if (!isFinite(src) || !isFinite(prev) || src < 0 || prev < 0 ||
+            src > srcMax || prev > dstMax) {
+            return;
+        }
+        var last = anchors[anchors.length - 1];
+        if (src <= last.src + 0.5 || prev <= last.prev + 0.5) {
+            return;
+        }
+        anchors.push({ src: src, prev: prev });
+    }
+
+    function buildScrollAnchors() {
+        if (!state.active || !state.preview) {
+            return [];
+        }
+        var preview = state.preview;
+        var se = sourceScroller();
+        var srcMax = Math.max(0, se.scrollHeight - se.clientHeight);
+        var dstMax = Math.max(0, preview.scrollHeight - preview.clientHeight);
+        if (srcMax <= 0 || dstMax <= 0) {
+            return [];
+        }
+        var srcEls = getSourceLineElements();
+        var srcTexts = [];
+        var srcTops = [];
+        var i;
+        for (i = 0; i < srcEls.length; i++) {
+            srcTexts.push((srcEls[i].textContent || '').replace(/\u00a0/g, ' '));
+            srcTops.push(srcEls[i].getBoundingClientRect().top + se.scrollTop);
+        }
+        var cursor = 0;
+        if (hasPreviewFrontmatter(preview)) {
+            var fmEnd = findSourceFrontmatterEnd(srcTexts);
+            if (fmEnd >= 0) {
+                cursor = fmEnd + 1;
+            }
+        }
+        var anchors = [{ src: 0, prev: 0 }];
+        var previewRect = preview.getBoundingClientRect();
+        var blocks = preview.children;
+        for (var bi = 0; bi < blocks.length; bi++) {
+            var block = blocks[bi];
+            var cls = ' ' + (block.className || '') + ' ';
+            if (cls.indexOf(' ' + FRONTMATTER_BAR_CLASS + ' ') >= 0) {
+                continue;
+            }
+            var prevY = block.getBoundingClientRect().top - previewRect.top + preview.scrollTop;
+            var found = -1;
+            var isMermaid = cls.indexOf(' ' + MERMAID_CONTAINER_CLASS + ' ') >= 0;
+            var isToc = !!(block.querySelector && block.querySelector('.wiz_toc_layer'));
+            if (isMermaid) {
+                for (i = cursor; i < srcTexts.length; i++) {
+                    if (/^\s*(`{3,}|~{3,})\s*mermaid\b/i.test(srcTexts[i])) {
+                        found = i;
+                        break;
+                    }
+                }
+            } else if (isToc) {
+                for (i = cursor; i < srcTexts.length; i++) {
+                    if (/^\s*\[toc\]\s*$/i.test(srcTexts[i].replace(/\u00a0/g, ' '))) {
+                        found = i;
+                        break;
+                    }
+                }
+            } else {
+                var pk = scrollTextKey(block.textContent);
+                if (pk.length < 2) {
+                    continue;
+                }
+                for (i = cursor; i < srcTexts.length; i++) {
+                    var raw = srcTexts[i];
+                    if (!raw || /^\s*(`{3,}|~{3,})/.test(raw)) {
+                        continue;
+                    }
+                    var sk = scrollTextKey(stripMarkdownLinePrefixes(raw));
+                    if (sk.length < 2) {
+                        continue;
+                    }
+                    var lim = Math.min(pk.length, sk.length, 32);
+                    if (lim >= 2 && pk.slice(0, lim) === sk.slice(0, lim)) {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+            if (found >= 0) {
+                cursor = found + 1;
+                appendScrollAnchor(anchors, srcTops[found], prevY, srcMax, dstMax);
+            }
+        }
+        var last = anchors[anchors.length - 1];
+        if (last && srcMax > last.src + 0.5 && dstMax > last.prev + 0.5) {
+            anchors.push({ src: srcMax, prev: dstMax });
+        }
+        return anchors;
+    }
+
+    function ensureScrollAnchors() {
+        if (!state.scrollAnchors) {
+            state.scrollAnchors = buildScrollAnchors();
+        }
+        return state.scrollAnchors;
+    }
+
+    function mapScrollPosition(pos, anchors, fromKey, toKey) {
+        if (!anchors || anchors.length < 2) {
+            return null;
+        }
+        if (pos <= anchors[0][fromKey]) {
+            return anchors[0][toKey];
+        }
+        for (var i = 1; i < anchors.length; i++) {
+            var a = anchors[i - 1];
+            var b = anchors[i];
+            if (pos <= b[fromKey]) {
+                var span = b[fromKey] - a[fromKey];
+                var t = span > 0 ? (pos - a[fromKey]) / span : 0;
+                return a[toKey] + Math.max(0, Math.min(1, t)) * (b[toKey] - a[toKey]);
+            }
+        }
+        return anchors[anchors.length - 1][toKey];
+    }
+
     function syncFromSource() {
         if (!state.active || !state.preview || state.rendering) {
             return;
@@ -1079,8 +1283,12 @@
         if (srcMax <= 0 || dstMax <= 0) {
             return;
         }
+        var target = mapScrollPosition(se.scrollTop, ensureScrollAnchors(), 'src', 'prev');
+        if (target === null) {
+            target = (se.scrollTop / srcMax) * dstMax;
+        }
         state.lastSourceSync = now;
-        state.preview.scrollTop = (se.scrollTop / srcMax) * dstMax;
+        state.preview.scrollTop = Math.max(0, Math.min(dstMax, target));
     }
 
     function syncFromPreview() {
@@ -1097,8 +1305,12 @@
         if (srcMax <= 0 || dstMax <= 0) {
             return;
         }
+        var target = mapScrollPosition(state.preview.scrollTop, ensureScrollAnchors(), 'prev', 'src');
+        if (target === null) {
+            target = (state.preview.scrollTop / dstMax) * srcMax;
+        }
         state.lastPreviewSync = now;
-        window.scrollTo(0, (state.preview.scrollTop / dstMax) * srcMax);
+        window.scrollTo(0, Math.max(0, Math.min(srcMax, target)));
     }
 
     function beginDrag(event) {
@@ -1172,10 +1384,12 @@
         var srcMax = Math.max(0, se.scrollHeight - se.clientHeight);
         var rect = preview.getBoundingClientRect();
         var y = event.clientY - rect.top + preview.scrollTop;
-        // Map by content height rather than scrollable overflow: a short
-        // document has no overflow, yet clicking remains meaningful.
-        var contentHeight = Math.max(1, preview.scrollHeight);
-        var ratio = Math.max(0, Math.min(1, y / contentHeight));
+        var dstMax = Math.max(0, preview.scrollHeight - preview.clientHeight);
+        var pos = Math.max(0, Math.min(dstMax, y));
+        var target = mapScrollPosition(pos, ensureScrollAnchors(), 'prev', 'src');
+        if (target === null) {
+            target = dstMax > 0 ? (pos / dstMax) * srcMax : 0;
+        }
         if (state.compact && state.compactPreview) {
             state.compactPreview = false;
             document.documentElement.classList.remove('wiz-split-compact-preview');
@@ -1184,7 +1398,7 @@
             }
         }
         state.lastPreviewSync = Date.now();
-        window.scrollTo(0, ratio * srcMax);
+        window.scrollTo(0, Math.max(0, Math.min(srcMax, target)));
         try {
             if (window.WizEditor && typeof window.WizEditor.focus === 'function') {
                 window.WizEditor.focus();
