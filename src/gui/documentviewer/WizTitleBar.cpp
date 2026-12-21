@@ -14,6 +14,9 @@
 #include <QMap>
 #include <QShortcut>
 #include <QPushButton>
+#include <QToolButton>
+#include <QButtonGroup>
+#include <QHBoxLayout>
 
 #include "share/jsoncpp/json/json.h"
 
@@ -82,6 +85,7 @@ WizTitleBar::WizTitleBar(WizExplorerApp& app, QWidget *parent)
     , m_attachments(nullptr)
     , m_editButtonAnimation(nullptr)
     , m_commentManager(new WizCommentManager(this))
+    , m_bMarkdownNote(false)
 {
     setObjectName("document-title-bar");
 
@@ -118,6 +122,51 @@ WizTitleBar::WizTitleBar(WizExplorerApp& app, QWidget *parent)
     connect(m_editBtn, SIGNAL(clicked()), SLOT(onEditButtonClicked()));
     auto edit_shortcut = new QShortcut(shortcut, this);
     connect(edit_shortcut, &QShortcut::activated, this, &WizTitleBar::onEditButtonClicked);
+
+    // Markdown 笔记的三态切换：源码 / 分栏 / 阅读
+    m_markdownModeSwitcher = new QWidget(this);
+    m_markdownModeSwitcher->setObjectName("markdownViewModeSwitcher");
+    QHBoxLayout* markdownModeLayout = new QHBoxLayout(m_markdownModeSwitcher);
+    markdownModeLayout->setContentsMargins(0, 0, 0, 0);
+    markdownModeLayout->setSpacing(0);
+    m_markdownModeGroup = new QButtonGroup(this);
+    m_markdownModeGroup->setExclusive(true);
+    auto createModeButton = [&](const QString& text, const QString& tip) {
+        QToolButton* btn = new QToolButton(m_markdownModeSwitcher);
+        btn->setText(text);
+        btn->setToolTip(tip);
+        btn->setCheckable(true);
+        btn->setAutoRaise(true);
+        btn->setFixedHeight(nTitleHeight);
+        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        return btn;
+    };
+    m_sourceModeBtn = createModeButton(tr("源码"), tr("Markdown source editing view"));
+    m_splitModeBtn = createModeButton(tr("分栏"), tr("Edit source and preview side by side"));
+    m_readModeBtn = createModeButton(tr("阅读"), tr("Reading view"));
+    m_markdownModeGroup->addButton(m_sourceModeBtn, modeEditor);
+    m_markdownModeGroup->addButton(m_splitModeBtn, modeSplit);
+    m_markdownModeGroup->addButton(m_readModeBtn, modeReader);
+    markdownModeLayout->addWidget(m_sourceModeBtn);
+    markdownModeLayout->addWidget(m_splitModeBtn);
+    markdownModeLayout->addWidget(m_readModeBtn);
+    m_markdownModeSwitcher->setStyleSheet(
+        "QToolButton { border: 1px solid #c0c4ca; border-radius: 3px; padding: 0 8px; margin: 0 1px; }"
+        "QToolButton:checked { background: #2b7bb9; border-color: #2b7bb9; color: #ffffff; }"
+        "QToolButton:disabled { color: #999999; }");
+    m_markdownModeSwitcher->setVisible(false);
+    connect(m_markdownModeGroup, static_cast<void (QButtonGroup::*)(int)>(&QButtonGroup::buttonClicked),
+            this, &WizTitleBar::onMarkdownModeButtonClicked);
+    m_markdownMenuBtn = new QToolButton(this);
+    m_markdownMenuBtn->setText(QString::fromUtf8("⋯"));
+    m_markdownMenuBtn->setToolTip(tr("More actions"));
+    m_markdownMenuBtn->setFixedHeight(nTitleHeight);
+    m_markdownMenuBtn->setAutoRaise(true);
+    m_markdownMenuBtn->setPopupMode(QToolButton::InstantPopup);
+    m_markdownMenuBtn->setMenu(createEditorMenu());
+    m_markdownMenuBtn->setVisible(false);
+    auto preview_shortcut = new QShortcut(QKeySequence("Ctrl+Shift+P"), this);
+    connect(preview_shortcut, &QShortcut::activated, this, &WizTitleBar::onToggleSplitPreview);
 
     m_mindmapBtn = new WizToolButton(this, WizToolButton::ImageOnly);
     m_mindmapBtn->setCheckable(true);
@@ -223,7 +272,11 @@ WizTitleBar::WizTitleBar(WizExplorerApp& app, QWidget *parent)
     m_documentToolBar->setContextMenuPolicy(Qt::PreventContextMenu);
     m_documentToolBar->setMovable(false);
     m_documentToolBar->addWidget(m_editTitle);
-    m_documentToolBar->addWidget(m_editBtn);
+    m_editBtnAction = m_documentToolBar->addWidget(m_editBtn);
+    m_markdownModeSwitcherAction = m_documentToolBar->addWidget(m_markdownModeSwitcher);
+    m_markdownMenuBtnAction = m_documentToolBar->addWidget(m_markdownMenuBtn);
+    m_markdownModeSwitcherAction->setVisible(false);
+    m_markdownMenuBtnAction->setVisible(false);
     m_documentToolBar->addWidget(new WizFixedSpacer(QSize(7, 1), m_documentToolBar));
     m_mindmapAction = m_documentToolBar->addWidget(m_mindmapBtn);
     m_documentToolBar->addWidget(m_separateBtn);
@@ -372,6 +425,8 @@ void WizTitleBar::setLocked(bool bReadOnly, int nReason, bool bIsGroup)
     m_notifyBar->showPermissionNotify(nReason);
     m_editTitle->setReadOnly(bReadOnly);
     m_editBtn->setEnabled(!bReadOnly);
+    m_markdownModeSwitcher->setEnabled(!bReadOnly);
+    m_markdownMenuBtn->setEnabled(!bReadOnly);
 
     if (nReason == WizNotifyBar::Deleted)
     {
@@ -408,7 +463,7 @@ QMenu* WizTitleBar::createEditorMenu()
 {
     QMenu* editorMenu = new QMenu(this);
     // Check mode
-    if (noteView()->editorMode() == modeEditor) {
+    if (noteView()->isEditing()) {
         // Editing mode only allow one action.
         editorMenu->addAction(tr("Discard changes"), this, &WizTitleBar::handleDiscardChanges);
         return editorMenu;
@@ -552,6 +607,10 @@ void WizTitleBar::onEditorChanged()
 void WizTitleBar::setNote(const WIZDOCUMENTDATA& data, WizEditorMode editorMode, bool locked)
 {
     updateInfo(data);
+    m_bMarkdownNote = WizIsMarkdownNote(data);
+    m_markdownModeSwitcherAction->setVisible(m_bMarkdownNote);
+    m_markdownMenuBtnAction->setVisible(m_bMarkdownNote);
+    m_editBtnAction->setVisible(!m_bMarkdownNote);
     setEditorMode(editorMode);
 
     WizDatabase& db = m_app.databaseManager().db(data.strKbGUID);
@@ -577,10 +636,18 @@ void WizTitleBar::setEditorMode(WizEditorMode editorMode)
 {
     m_editTitle->setReadOnly(editorMode == modeReader);
     m_editBtn->setState(editorMode == modeEditor ? WizEditButton::Checked : WizEditButton::Normal);
+    if (QAbstractButton* btn = m_markdownModeGroup->button(editorMode))
+        btn->setChecked(true);
     // Refresh button side menu
     m_editBtn->menu()->deleteLater();
     QMenu* extEditorMenu = createEditorMenu();
     m_editBtn->setMenu(extEditorMenu);
+    if (m_markdownMenuBtn)
+    {
+        if (m_markdownMenuBtn->menu())
+            m_markdownMenuBtn->menu()->deleteLater();
+        m_markdownMenuBtn->setMenu(createEditorMenu());
+    }
 }
 
 void WizTitleBar::setEditButtonEnabled(bool enable)
@@ -681,7 +748,22 @@ void WizTitleBar::applyButtonStateForSeparateWindow(bool inSeparateWindow)
 void WizTitleBar::onEditButtonClicked()
 {
     // Switch editor mode
-    noteView()->setEditorMode(noteView()->editorMode() == modeEditor ? modeReader: modeEditor);
+    WizEditorMode mode = noteView()->editorMode();
+    if (WizIsMarkdownNote(noteView()->note()))
+    {
+        // Markdown 笔记按 源码 -> 分栏 -> 阅读 循环
+        if (mode == modeEditor)
+            mode = modeSplit;
+        else if (mode == modeSplit)
+            mode = modeReader;
+        else
+            mode = modeEditor;
+    }
+    else
+    {
+        mode = (mode == modeEditor) ? modeReader : modeEditor;
+    }
+    noteView()->setEditorMode(mode);
     //
     WizAnalyzer& analyzer = WizAnalyzer::getAnalyzer();
     if (noteView()->isEditing())
@@ -692,6 +774,26 @@ void WizTitleBar::onEditButtonClicked()
     {
         analyzer.logAction("viewNote");
     }
+}
+
+void WizTitleBar::onMarkdownModeButtonClicked(int id)
+{
+    if (!noteView() || noteView()->isLocked())
+        return;
+    WizEditorMode mode = id == modeEditor ? modeEditor : (id == modeSplit ? modeSplit : modeReader);
+    if (noteView()->editorMode() == mode)
+        return;
+    noteView()->setEditorMode(mode);
+    WizAnalyzer& analyzer = WizAnalyzer::getAnalyzer();
+    analyzer.logAction(noteView()->isEditing() ? "editNote" : "viewNote");
+}
+
+void WizTitleBar::onToggleSplitPreview()
+{
+    if (!noteView() || noteView()->isLocked() || !WizIsMarkdownNote(noteView()->note()))
+        return;
+    WizEditorMode mode = noteView()->editorMode();
+    noteView()->setEditorMode(mode == modeSplit ? modeEditor : modeSplit);
 }
 
 /**
@@ -1110,6 +1212,4 @@ void CollaborationTitleBar::stopEditButtonAnimation()
         m_editButtonAnimation->stopPlay();
     }
 }
-
-
 

@@ -9,6 +9,8 @@ class QString;
 class QMenu;
 class QToolBar;
 class QPushButton;
+class QToolButton;
+class QButtonGroup;
 struct WIZDOCUMENTDATA;
 class WizDatabase;
 class WizTagListWidget;
@@ -67,6 +69,8 @@ public:
 
 public Q_SLOTS:
     void onEditButtonClicked();
+    void onMarkdownModeButtonClicked(int id);
+    void onToggleSplitPreview();
     void onSeparateButtonClicked();
     void onExternalEditorMenuSelected();
     void onEditorOptionSelected();
@@ -136,6 +140,15 @@ private:
     WizNotifyBar* m_notifyBar;
 
     WizEditButton* m_editBtn;
+    QAction* m_editBtnAction;
+    QWidget* m_markdownModeSwitcher;
+    QAction* m_markdownModeSwitcherAction;
+    QButtonGroup* m_markdownModeGroup;
+    QToolButton* m_sourceModeBtn;
+    QToolButton* m_splitModeBtn;
+    QToolButton* m_readModeBtn;
+    QToolButton* m_markdownMenuBtn;
+    QAction* m_markdownMenuBtnAction;
     WizToolButton* m_mindmapBtn;
     QAction* m_mindmapAction;
     WizToolButton* m_separateBtn;
@@ -159,6 +172,7 @@ private:
 
     QString m_strWebchannelUrl;
     WizAnimateAction* m_editButtonAnimation;
+    bool m_bMarkdownNote;
 };
 
 class CollaborationTitleBar : public QWidget

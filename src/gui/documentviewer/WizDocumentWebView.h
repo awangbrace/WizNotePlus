@@ -71,7 +71,7 @@ public:
     void trySaveDocument(const WIZDOCUMENTDATA& data, bool force, std::function<void(const QVariant &)> callback);
     void reloadNoteData(const WIZDOCUMENTDATA& data);
 
-    bool isEditing() const { return m_currentEditorMode == modeEditor; }
+    bool isEditing() const { return m_currentEditorMode != modeReader; }
     /*bool isExternalEditing() const {return m_currentEditorMode == modeExternal;}*/
 
     void setNoteTitleInited(bool inited);
@@ -88,7 +88,7 @@ public:
     /* editor related */
     void editorResetFont();
     void editorFocus();
-    void enableEditor(bool enalbe);
+    void enableEditor(WizEditorMode mode);
     QString noteResourcesPath();
     void updateSvg(QString data);
 

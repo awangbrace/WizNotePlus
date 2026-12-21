@@ -798,7 +798,8 @@ enum WizDocumentViewMode
 enum WizEditorMode
 {
     modeEditor,
-    modeReader
+    modeReader,
+    modeSplit
 };
 
 

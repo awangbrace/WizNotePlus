@@ -336,6 +336,9 @@ void WizDocumentWebView::keyPressEvent(QKeyEvent* event)
     // special cases process
     if (event->key() == Qt::Key_Escape)
     {
+        // Esc returns an editing note (including split view) to reading mode.
+        if (view()->isEditing())
+            view()->setEditorMode(modeReader);
         // FIXME: press esc will insert space at cursor if not clear focus
         clearFocus();
         return;
@@ -405,7 +408,7 @@ void WizDocumentWebView::mousePressEvent(QMouseEvent* event)
 
 void WizDocumentWebView::focusInEvent(QFocusEvent *event)
 {
-    if (m_currentEditorMode == modeEditor) {
+    if (isEditing()) {
         Q_EMIT focusIn();
     }
 
@@ -495,7 +498,7 @@ void WizDocumentWebView::discardChanges()
 {
     isModified([=](bool modified){
         // Close rich text editor
-        enableEditor(false);
+        enableEditor(modeReader);
         m_currentEditorMode = modeReader;
         // Stop auto save
         m_timerAutoSave.stop();
@@ -817,7 +820,7 @@ void WizDocumentWebView::viewDocument(const WIZDOCUMENTDATA& doc, WizEditorMode 
 
     if (m_bNewNote)
     {
-        editorMode = modeEditor;
+        editorMode = WizIsMarkdownNote(doc) ? modeSplit : modeEditor;
     }
 
     // ask extract and load
@@ -927,16 +930,22 @@ void WizDocumentWebView::editorFocus()
  * @brief open native rich text edit
  * @param enalbe
  */
-void WizDocumentWebView::enableEditor(bool enalbe)
+void WizDocumentWebView::enableEditor(WizEditorMode mode)
 {
-    if (enalbe)
+    if (mode != modeReader)
     {
-        page()->runJavaScript("WizEditor.on();");
+        if (mode == modeSplit)
+            page()->runJavaScript("WizEditor.on(function(){if(window.WizSplitView) WizSplitView.start();});"
+                                  "if(window.WizSplitView) WizSplitView.start();");
+        else
+            page()->runJavaScript("WizEditor.on(function(){if(window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
+                                  "if(window.WizSplitView){WizSplitView.ensureEscapeHandler();WizSplitView.stop();}");
         setFocus();
     }
     else
     {
-        QString code = QString("WizEditor.off({reader: {type:'%1'}});").arg(getNoteType());
+        QString code = QString("if(window.WizSplitView) WizSplitView.stop();"
+                               "WizEditor.off({reader: {type:'%1'}});").arg(getNoteType());
         //
         page()->runJavaScript(code);
         //
@@ -1142,10 +1151,16 @@ void WizDocumentWebView::onEditorLoadFinished(bool ok)
                                        editorPath, lang, userGUID, userAlias,
                                        ignoreTable ? "true" : "false",
                                        noteType);
-    if (m_currentEditorMode == modeEditor) {
+    if (isEditing()) {
         // Open rich text editor when doc is in edit mode
-        strCode += "WizEditor.on();";
+        if (m_currentEditorMode == modeSplit)
+            strCode += "WizEditor.on(function(){if(window.WizSplitView) WizSplitView.start();});"
+                       "if(window.WizSplitView) WizSplitView.start();";
+        else
+            strCode += "WizEditor.on(function(){if(window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
+                       "if(window.WizSplitView){WizSplitView.ensureEscapeHandler();WizSplitView.stop();}";
     } else {
+        strCode += "if(window.WizSplitView) WizSplitView.stop();";
         // Close rich text editor when doc is in read mode
         if (keywords.isEmpty()) {
             strCode += "WizEditor.off();";
@@ -1422,6 +1437,7 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     QString strResourcePath = Utils::WizPathResolve::resourcesPath();
     QString strHtmlEditorPath = strResourcePath + "files/wizeditor/";
     QString strWebEnginePath = strResourcePath + "files/webengine/";
+    QString strSplitJS = QUrl::fromLocalFile(strHtmlEditorPath + "wizSplitView.js").toString();
     //
 #ifdef DEBUG_EDITOR
     QString strEditorJS = "http://192.168.1.73:8080/libs/wizEditor/wizEditorForMac.js";
@@ -1436,6 +1452,7 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     files[strEditorJS] = "";
     files[strWebChannelJS] = "";
     files[strInit] = "";
+    files[strSplitJS] = "";
     //
     /*
      *
@@ -1569,7 +1586,7 @@ void WizDocumentWebView::loadDocumentInWeb(WizEditorMode editorMode)
     m_currentEditorMode = editorMode;
     if (oldMode != m_currentEditorMode)
     {
-        if (m_currentEditorMode == modeEditor) {
+        if (m_currentEditorMode != modeReader) {
             Q_EMIT focusIn();
         } else {
             Q_EMIT focusOut();
@@ -1598,7 +1615,7 @@ void WizDocumentWebView::setEditorMode(WizEditorMode mode)
     if (m_currentEditorMode == mode)
         return;
 
-    bool editing = mode == modeEditor;
+    bool editing = mode != modeReader;
 
     // show editor toolbar properly
     if (!editing && hasFocus()) {
@@ -1615,7 +1632,7 @@ void WizDocumentWebView::setEditorMode(WizEditorMode mode)
         return;
 
     trySaveDocument(docData, false, [=](const QVariant&){
-        enableEditor(editing);
+        enableEditor(mode);
         if (editing) {
             setFocus(Qt::MouseFocusReason);
             editorFocus();
@@ -1624,7 +1641,7 @@ void WizDocumentWebView::setEditorMode(WizEditorMode mode)
 
     m_currentEditorMode = mode;
 
-    if (m_currentEditorMode == modeEditor) {
+    if (editing) {
         m_timerAutoSave.start();
     } else {
         m_timerAutoSave.stop();
@@ -1646,7 +1663,7 @@ void WizDocumentWebView::trySaveDocument(const WIZDOCUMENTDATA& data, bool force
         return;
     }
 
-    if (m_currentEditorMode == modeEditor)
+    if (isEditing())
     {
         // save note under editable pattern
         saveEditingViewDocument(data, force, callback);

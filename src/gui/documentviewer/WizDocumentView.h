@@ -104,7 +104,8 @@ private:
 public:
     const WIZDOCUMENTDATAEX& note() const override { return m_note; }
     bool isLocked() const { return m_bLocked; }
-    bool isEditing() const { return m_editorMode == modeEditor; }
+    bool isEditing() const { return m_editorMode != modeReader; }
+    bool isSplitMode() const { return m_editorMode == modeSplit; }
     WizEditorMode editorMode() const override { return m_editorMode; }
 
     bool reload();

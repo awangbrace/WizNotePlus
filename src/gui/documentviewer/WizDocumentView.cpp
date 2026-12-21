@@ -430,7 +430,21 @@ void WizDocumentView::initStat(const WIZDOCUMENTDATA& data, bool forceEdit)
 
     m_editorMode = modeReader;
     if (!m_bLocked) {
-        if (forceEdit || m_defaultViewMode == viewmodeAlwaysEditing) {
+        if (WizIsMarkdownNote(data)) {
+            if (forceEdit) {
+                m_editorMode = modeEditor;
+            } else {
+                const QString saved = m_userSettings.get("MarkdownViewMode", data.strGUID);
+                if (saved == "editor") {
+                    m_editorMode = modeEditor;
+                } else if (saved == "reader") {
+                    m_editorMode = modeReader;
+                } else {
+                    // Markdown notes open in split view by default.
+                    m_editorMode = modeSplit;
+                }
+            }
+        } else if (forceEdit || m_defaultViewMode == viewmodeAlwaysEditing) {
             m_editorMode = modeEditor;
         }
     }
@@ -588,7 +602,7 @@ void WizDocumentView::setEditorMode(WizEditorMode mode)
     if (m_editorMode == mode)
         return;
 
-    bool edit = mode == modeEditor;
+    bool edit = mode != modeReader;
     bool read = !edit;
 
     // 检查文档的团队编辑状态
@@ -606,6 +620,12 @@ void WizDocumentView::setEditorMode(WizEditorMode mode)
 
     // 设置文档视图编辑器状态
     m_editorMode = mode;
+
+    if (WizIsMarkdownNote(m_note) && !m_note.strGUID.isEmpty())
+    {
+        m_userSettings.set("MarkdownViewMode", m_note.strGUID,
+                           mode == modeEditor ? "editor" : (mode == modeSplit ? "split" : "reader"));
+    }
 
     if (read)
     {
@@ -634,7 +654,7 @@ void WizDocumentView::setEditorMode(WizEditorMode mode)
     // 发送团队文档编辑状态
     if (isGroupNote)
     {
-        if (m_editorMode == modeEditor)
+        if (edit)
         {
             sendDocumentEditingStatus();
         }
@@ -651,6 +671,10 @@ void WizDocumentView::setEditorMode(WizEditorMode mode)
 void WizDocumentView::setDefaultViewMode(WizDocumentViewMode mode)
 {
     m_defaultViewMode = mode;
+
+    // 全局的富文本默认视图设置不应覆盖 Markdown 笔记的三态记忆。
+    if (!m_note.strGUID.isEmpty() && WizIsMarkdownNote(m_note))
+        return;
 
     switch (m_defaultViewMode)
     {
@@ -791,7 +815,7 @@ void WizDocumentView::loadNote(const WIZDOCUMENTDATAEX& doc)
 
     m_noteLoaded = true;
 
-    if (m_editorMode == modeEditor && m_web->hasFocus())
+    if (isEditing() && m_web->hasFocus())
     {
         sendDocumentEditingStatus();
     }
@@ -925,7 +949,7 @@ void WizDocumentView::on_download_finished(const WIZOBJECTDATA &data, bool bSucc
         return;
     }
 
-    if (m_editorMode == modeEditor)
+    if (isEditing())
         return;
 
 

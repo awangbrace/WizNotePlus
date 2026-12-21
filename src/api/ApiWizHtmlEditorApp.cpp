@@ -103,6 +103,13 @@ void ApiWizHtmlEditorApp::onReturn(){
     m_documentWebView->onReturn();
 }
 
+void ApiWizHtmlEditorApp::onEditorEscape()
+{
+    WizDocumentView* documentView = m_documentWebView->view();
+    if (documentView && WizIsMarkdownNote(documentView->note()) && documentView->isEditing())
+        documentView->setEditorMode(modeReader);
+}
+
 void ApiWizHtmlEditorApp::doPaste()
 {
     m_documentWebView->doPaste();

@@ -50,6 +50,7 @@ public:
     Q_INVOKABLE void setModified(bool b);
     Q_INVOKABLE void onNoteLoadFinished();
     Q_INVOKABLE void onReturn();
+    Q_INVOKABLE void onEditorEscape();
     Q_INVOKABLE void doPaste();
     Q_INVOKABLE void doCopy();
     Q_INVOKABLE void afterCopied();
