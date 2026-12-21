@@ -616,7 +616,12 @@ else()
     add_definitions(-DUNICODE=TRUE)
     add_definitions(-D_UNICODE=TRUE)
     add_definitions(-DNOMINMAX)
-    #add_compile_options("/utf-8") # UNICODE or _UNICODE may not work
+    if(MSVC)
+        # All sources are UTF-8; without this MSVC converts narrow literals
+        # (such as the Markdown view labels) to the system code page and Qt
+        # then mis-decodes them as UTF-8, producing garbled text on Windows.
+        add_compile_options("/utf-8")
+    endif()
     add_executable(WizNotePlus WIN32 ${wiznote_SOURCES} ${wiznote_HEADERS} 
         ${wiznote_FORM_HEADERS} ${wiznote_QM} ${wiznote_RC} 
         ${CMAKE_SOURCE_DIR}/resources/logo.rc
