@@ -415,6 +415,21 @@ void WizUserSettings::setEnableSpellCheck(bool b)
     set("SpellCheck", b ? "1" : "0");
 }
 
+bool WizUserSettings::isEnableGfmCompatMode() const
+{
+    QString strGfmCompatMode = get("GfmCompatMode");
+    if (!strGfmCompatMode.isEmpty()) {
+        return strGfmCompatMode.toInt() ? true : false;
+    }
+
+    return false;
+}
+
+void WizUserSettings::setEnableGfmCompatMode(bool b)
+{
+    set("GfmCompatMode", b ? "1" : "0");
+}
+
 bool WizUserSettings::isEnableOpenLinkWithDesktopBrowser() const
 {
     if (qEnvironmentVariableIsSet("QTWEBENGINE_DISABLE_SANDBOX"))

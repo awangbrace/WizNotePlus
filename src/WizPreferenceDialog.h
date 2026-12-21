@@ -53,6 +53,7 @@ public Q_SLOTS:
     void updateEditorFont(const QFont& font);
 
     void on_enableSpellCheck(bool checked);
+    void on_enableGfmCompatMode(bool checked);
     void on_enableOpenLinkWithDesktopBrowser(bool checked);
 
 private slots:

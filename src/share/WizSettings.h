@@ -74,7 +74,8 @@ enum WizOptionsType
     wizoptionsFolders,
     wizoptionsSpellCheck,
     wizoptionsOpenLinkWithDesktopBrowser,
-    wizoptionsSpacing
+    wizoptionsSpacing,
+    wizoptionsGfmCompatMode
 };
 
 enum WizPositionType
@@ -141,6 +142,9 @@ public:
 
     bool isEnableSpellCheck() const;
     void setEnableSpellCheck(bool b);
+
+    bool isEnableGfmCompatMode() const;
+    void setEnableGfmCompatMode(bool b);
 
     bool isEnableOpenLinkWithDesktopBrowser() const;
     void setEnableOpenLinkWithDesktopBrowser(bool b);

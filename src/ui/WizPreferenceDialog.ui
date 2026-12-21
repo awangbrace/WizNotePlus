@@ -423,6 +423,19 @@
         </widget>
        </item>
        <item>
+        <widget class="QCheckBox" name="gfmCompatMode">
+         <property name="text">
+          <string>GFM compatible mode (GitHub Flavored Markdown: tables, task lists, strikethrough, autolinks, tagfilter)</string>
+         </property>
+         <property name="toolTip">
+          <string>Render Markdown with CommonMark 0.31.2 + GFM rules (tables, task lists, strikethrough, autolink literals, tagfilter). Existing notes may look different after enabling.</string>
+         </property>
+         <property name="checked">
+          <bool>false</bool>
+         </property>
+        </widget>
+       </item>
+       <item>
         <layout class="QHBoxLayout" name="horizontalLayout_5">
          <item>
           <spacer name="horizontalSpacer_2">

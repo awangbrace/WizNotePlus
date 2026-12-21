@@ -1,0 +1,23 @@
+{
+  "name": "wiznote-gfm-bundle",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline micromark + GFM extension browser bundle and spec tests for WizNotePlus GFM compatibility mode",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test/commonmark-spec.test.mjs"
+  },
+  "dependencies": {
+    "micromark": "4.0.3",
+    "micromark-extension-gfm-table": "2.1.2",
+    "micromark-extension-gfm-task-list-item": "2.1.0",
+    "micromark-extension-gfm-strikethrough": "2.1.0",
+    "micromark-extension-gfm-autolink-literal": "2.1.0",
+    "micromark-extension-gfm-tagfilter": "2.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.1"
+  }
+}

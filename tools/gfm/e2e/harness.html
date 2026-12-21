@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WizNotePlus GFM reading harness</title>
+<!--
+  Reading-mode E2E harness.
+
+  Script injection order mirrors WizDocumentWebView::getAllEditorScriptAndStyleFileName
+  (src/gui/documentviewer/WizDocumentWebView.cpp), which stores the local file URLs in
+  a std::map sorted by URL:
+    share/files/webengine/wizwebchannel.js
+    share/files/wizeditor/dependency/gfm/micromark-gfm.min.js
+    share/files/wizeditor/dependency/js-yaml/js-yaml.min.js
+    share/files/wizeditor/editorHelper.js
+    share/files/wizeditor/wizEditorForMac.js   (overridable via ?bundle=<url>)
+    share/files/wizeditor/wizGfmRender.js
+    share/files/wizeditor/wizSplitView.js
+
+  URL parameters:
+    fixture=<name>   Markdown fixture under fixtures/<name>.md (with or without .md)
+    gfm=0|1          value written to window.__wizGfmMode (default 0)
+    bundle=<url>     optional alternate wizEditorForMac.js (e.g. baseline bundle for
+                     byte-for-byte legacy regression). Defaults to the repo bundle.
+-->
+<script src="../../../share/files/webengine/wizwebchannel.js"></script>
+<script src="../../../share/files/wizeditor/dependency/gfm/micromark-gfm.min.js"></script>
+<script src="../../../share/files/wizeditor/dependency/js-yaml/js-yaml.min.js"></script>
+<script src="../../../share/files/wizeditor/editorHelper.js"></script>
+<script>
+(function () {
+  var params = new URLSearchParams(window.location.search);
+  var bundle = params.get('bundle');
+  var src = bundle || '../../../share/files/wizeditor/wizEditorForMac.js';
+  document.write('<script src="' +
+    src.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') +
+    '"><\/script>');
+})();
+</script>
+<script src="../../../share/files/wizeditor/wizGfmRender.js"></script>
+<script src="../../../share/files/wizeditor/wizSplitView.js"></script>
+<script>
+/* Minimal Qt WebEngine bridge stubs for the browser harness.
+ * The real page gets these from QWebChannel in WizDocumentWebView; in headless
+ * Chrome there is no Qt transport, so WizExplorerApp / WizQtEditor are stubs.
+ * Only WizExplorerApp.onClickedImage and WizQtEditor.* callbacks are referenced
+ * by the bundle / editorHelper.js during reading-mode rendering.
+ */
+window.__harnessQtStub = true;
+window.qt = { webChannelTransport: {} };
+function __harnessMakeStub(data) {
+  return new Proxy(data || {}, {
+    get: function (target, prop) {
+      if (prop in target) return target[prop];
+      if (prop === 'then') return undefined;
+      return function () { return undefined; };
+    }
+  });
+}
+window.QWebChannel = function (transport, callback) {
+  var objects = {
+    WizExplorerApp: __harnessMakeStub({}),
+    WizQtEditor: __harnessMakeStub({
+      userAlias: 'harness',
+      userAvatarFilePath: '',
+      userGuid: '00000000-0000-0000-0000-000000000000'
+    })
+  };
+  Promise.resolve().then(function () { callback({ objects: objects }); });
+};
+</script>
+<link rel="stylesheet" href="../../../share/files/wizeditor/default.css">
+</head>
+<body class="wiz-editor-body" data-wiz-document-type="common">
+<script src="harness.js"></script>
+</body>
+</html>

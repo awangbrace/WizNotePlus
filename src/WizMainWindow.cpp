@@ -3652,6 +3652,11 @@ void WizMainWindow::on_options_settingsChanged(WizOptionsType type)
             docView->web()->editorResetSpellCheck();
         });
         break;
+    case wizoptionsGfmCompatMode:
+        processAllDocumentViews([=](WizDocumentView* docView){
+            docView->web()->applyGfmCompatMode(userSettings().isEnableGfmCompatMode());
+        });
+        break;
     default:
         break;
     }

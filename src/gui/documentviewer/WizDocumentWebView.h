@@ -93,6 +93,7 @@ public:
     void updateSvg(QString data);
 
     void editorResetSpellCheck();
+    void applyGfmCompatMode(bool enabled);
 
     void setIgnoreActiveWindowEvent(bool igoreEvent);
 

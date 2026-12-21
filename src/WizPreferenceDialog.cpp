@@ -86,6 +86,9 @@ WizPreferenceWindow::WizPreferenceWindow(WizExplorerApp& app, QWidget* parent)
     ui->spellCheck->setChecked(userSettings().isEnableSpellCheck());
     connect(ui->spellCheck, SIGNAL(toggled(bool)), this, SLOT(on_enableSpellCheck(bool)));
 
+    ui->gfmCompatMode->setChecked(userSettings().isEnableGfmCompatMode());
+    connect(ui->gfmCompatMode, SIGNAL(toggled(bool)), this, SLOT(on_enableGfmCompatMode(bool)));
+
     ui->openLinkWithDesktopBrowser->setChecked(userSettings().isEnableOpenLinkWithDesktopBrowser());
     connect(ui->openLinkWithDesktopBrowser, SIGNAL(toggled(bool)), this, SLOT(on_enableOpenLinkWithDesktopBrowser(bool)));
     if (qEnvironmentVariableIsSet("QTWEBENGINE_DISABLE_SANDBOX"))
@@ -544,6 +547,12 @@ void WizPreferenceWindow::on_enableSpellCheck(bool checked)
 {
     userSettings().setEnableSpellCheck(checked);
     Q_EMIT settingsChanged(wizoptionsSpellCheck);
+}
+
+void WizPreferenceWindow::on_enableGfmCompatMode(bool checked)
+{
+    userSettings().setEnableGfmCompatMode(checked);
+    Q_EMIT settingsChanged(wizoptionsGfmCompatMode);
 }
 
 void WizPreferenceWindow::on_enableOpenLinkWithDesktopBrowser(bool checked)

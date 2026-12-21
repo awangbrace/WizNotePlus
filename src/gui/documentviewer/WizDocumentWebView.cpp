@@ -1016,6 +1016,21 @@ void WizDocumentWebView::editorResetSpellCheck()
     }
 }
 
+void WizDocumentWebView::applyGfmCompatMode(bool enabled)
+{
+    QString strScript = QString("window.__wizGfmMode=%1;").arg(enabled ? "true" : "false");
+    if (m_currentEditorMode == modeSplit) {
+        strScript += "if(window.WizSplitView&&typeof window.WizSplitView.refresh==='function'){window.WizSplitView.refresh();}";
+    }
+    page()->runJavaScript(strScript);
+    if (m_currentEditorMode == modeReader) {
+        WizDocumentView* v = view();
+        if (v && !v->note().strGUID.isEmpty()) {
+            reloadNoteData(v->note());
+        }
+    }
+}
+
 
 void WizDocumentWebView::editorFocus()
 {
@@ -1255,6 +1270,7 @@ void WizDocumentWebView::onEditorLoadFinished(bool ok)
     // Initialize rich text editor
     QString strCode = "(async function(){\n";
     strCode += QString("window.__wizMarkdownEditing=%1;").arg(markdownEditing ? "true" : "false");
+    strCode += QString("window.__wizGfmMode=%1;").arg(m_app.userSettings().isEnableGfmCompatMode() ? "true" : "false");
     strCode += WizFormatString6("await WizEditorInit(\"%1\", \"%2\", \"%3\", \"%4\", %5, \"%6\", false);",
                                        editorPath, lang, userGUID, userAlias,
                                        ignoreTable ? "true" : "false",
@@ -1548,6 +1564,8 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     QString strWebEnginePath = strResourcePath + "files/webengine/";
     QString strSplitJS = QUrl::fromLocalFile(strHtmlEditorPath + "wizSplitView.js").toString();
     QString strJsYamlJS = QUrl::fromLocalFile(strHtmlEditorPath + "dependency/js-yaml/js-yaml.min.js").toString();
+    QString strGfmMicromarkJS = QUrl::fromLocalFile(strHtmlEditorPath + "dependency/gfm/micromark-gfm.min.js").toString();
+    QString strGfmRenderJS = QUrl::fromLocalFile(strHtmlEditorPath + "wizGfmRender.js").toString();
     //
 #ifdef DEBUG_EDITOR
     QString strEditorJS = "http://192.168.1.73:8080/libs/wizEditor/wizEditorForMac.js";
@@ -1564,6 +1582,8 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     files[strInit] = "";
     files[strSplitJS] = "";
     files[strJsYamlJS] = "";
+    files[strGfmMicromarkJS] = "";
+    files[strGfmRenderJS] = "";
     //
     /*
      *
