@@ -78,6 +78,10 @@
             '  z-index: 40 !important;',
             '  pointer-events: none !important;',
             '  overflow: visible !important;',
+            '  background: transparent !important;',
+            '  padding: 0 !important;',
+            '  margin: 0 !important;',
+            '  border: 0 !important;',
             '}',
             '#' + ROOT_ID + ' > * { pointer-events: auto !important; }',
             'html.wiz-split-active #' + PREVIEW_ID + ' {',
@@ -205,7 +209,6 @@
         if (!root) {
             root = document.createElement('div');
             root.id = ROOT_ID;
-            root.className = 'wiz-editor-body';
             root.setAttribute('wiz_style', 'unsave');
             root.setAttribute('data-wiz-split-ui', '1');
             // HTML 文档只允许在 html 元素下追加一个额外节点，因此所有浮层放在同一个 root 中。
@@ -274,22 +277,15 @@
         if (!doc.body) {
             return nodes;
         }
+        // Only match nodes whose own id marks them as MathJax output. Matching
+        // ancestors that merely contain #MathJax_SVG_glyphs can detach (and
+        // later delete) a whole note wrapper that happens to have an id.
         var bodyMatches = [];
         var all = doc.body.querySelectorAll('[id]');
         for (var j = 0; j < all.length; j++) {
             var el = all[j];
-            if (/^(MathJax|MJX)/i.test(el.id || '') ||
-                (el.querySelector && el.querySelector('#MathJax_SVG_glyphs'))) {
+            if (/^(MathJax|MJX)/i.test(el.id || '')) {
                 bodyMatches.push(el);
-            }
-        }
-        var children = doc.body.children || [];
-        for (var k = 0; k < children.length; k++) {
-            var child = children[k];
-            if ((/^(MathJax|MJX)/i.test(child.id || '') ||
-                (child.querySelector && child.querySelector('#MathJax_SVG_glyphs'))) &&
-                bodyMatches.indexOf(child) < 0) {
-                bodyMatches.push(child);
             }
         }
         for (var m = 0; m < bodyMatches.length; m++) {
@@ -1195,7 +1191,8 @@
             var prevY = block.getBoundingClientRect().top - previewRect.top + preview.scrollTop;
             var found = -1;
             var isMermaid = cls.indexOf(' ' + MERMAID_CONTAINER_CLASS + ' ') >= 0;
-            var isToc = !!(block.querySelector && block.querySelector('.wiz_toc_layer'));
+            var isToc = !!((block.matches && block.matches('.wiz_toc_layer')) ||
+                (block.querySelector && block.querySelector('.wiz_toc_layer')));
             if (isMermaid) {
                 for (i = cursor; i < srcTexts.length; i++) {
                     if (/^\s*(`{3,}|~{3,})\s*mermaid\b/i.test(srcTexts[i])) {
@@ -1225,7 +1222,13 @@
                         continue;
                     }
                     var lim = Math.min(pk.length, sk.length, 32);
-                    if (lim >= 2 && pk.slice(0, lim) === sk.slice(0, lim)) {
+                    // Short keys (e.g. "ok") must match exactly; otherwise a
+                    // 2-character source line matches any block starting with
+                    // those characters and skews every later anchor.
+                    var matched = lim >= 8
+                        ? pk.slice(0, lim) === sk.slice(0, lim)
+                        : (pk === sk);
+                    if (lim >= 2 && matched) {
                         found = i;
                         break;
                     }
@@ -1498,7 +1501,7 @@
 
         if (window.MutationObserver && document.body) {
             state.observer = new MutationObserver(function () {
-                if (state.active && !state.rendering && !state.saving && !state.saveToken) {
+                if (state.active && !state.saving && !state.saveToken) {
                     scheduleRender();
                 }
             });
@@ -1710,7 +1713,11 @@
         }
         try {
             var html = document.documentElement;
-            if (state.active) {
+            // If stop()+start() replaced the UI while this save was in
+            // flight, this token is stale: restoring its root/style/html
+            // attributes would duplicate the split UI and reintroduce old
+            // classes and split ratio.
+            if (state.active && state.saveToken === token) {
                 if (token.htmlClass) {
                     html.setAttribute('class', token.htmlClass);
                 } else {
@@ -1739,8 +1746,8 @@
         } finally {
             if (state.saveToken === token) {
                 state.saveToken = null;
+                state.saving = false;
             }
-            state.saving = false;
         }
     }
 

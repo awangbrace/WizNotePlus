@@ -596,6 +596,7 @@ void WizDocumentWebView::handleReloadTriggered()
 
 void WizDocumentWebView::discardChanges()
 {
+    ++m_editorGeneration;
     isModified([=](bool modified){
         // Close rich text editor
         enableEditor(modeReader);
@@ -1438,9 +1439,6 @@ void WizDocumentWebView::saveEditingViewDocument(const WIZDOCUMENTDATA &data, bo
                 return;
             }
         }
-        // reset save flag?
-        setModified(false);
-
         QString strFileName = m_mapFile.value(data.strGUID);
         QString strScript = "WizEditor.getContentHtml()";
 
@@ -1453,6 +1451,7 @@ void WizDocumentWebView::saveEditingViewDocument(const WIZDOCUMENTDATA &data, bo
                 if (!html.isEmpty())
                 {
                     succeeded = true;
+                    setModified(false);
                     m_currentNoteHtml = html;
                     WizSaveUnicodeTextToUtf8File(m_strNoteHtmlFileName, m_currentNoteHtml);
                     emit currentHtmlChanged();
