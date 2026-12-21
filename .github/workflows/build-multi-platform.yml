@@ -5,15 +5,54 @@ on:
     branches:
       - main
       - fix/private-tls-multi-platform
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      package_version:
+        description: 'Optional package version override, e.g. 2.12.0-private.3'
+        required: false
+        type: string
 
 env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine package version
+        id: version
+        shell: bash
+        env:
+          PACKAGE_VERSION_OVERRIDE: ${{ inputs.package_version }}
+        run: |
+          base=$(sed -n 's/^[[:space:]]*project(WizNotePlus VERSION \([^)]*\)).*/\1/p' CMakeLists.txt | head -n 1)
+          if [ -z "$base" ]; then
+            echo "Unable to determine project version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [ -n "$PACKAGE_VERSION_OVERRIDE" ]; then
+            version="${PACKAGE_VERSION_OVERRIDE#v}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${base}-${GITHUB_SHA::7}"
+          fi
+          echo "Package version: $version"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: prepare
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -93,14 +132,14 @@ jobs:
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool.AppImage
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run --no-appstream \
-            AppDir dist/WizNotePlus-linux-x86_64.AppImage
+            AppDir "dist/WizNotePlus-${PACKAGE_VERSION}-linux-x86_64.AppImage"
           ls -lh dist
 
       - name: Smoke test AppImage
         run: |
           set +e
           timeout 25s xvfb-run -a env QTWEBENGINE_DISABLE_SANDBOX=1 QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --disable-dev-shm-usage --no-sandbox" \
-            dist/WizNotePlus-linux-x86_64.AppImage --appimage-extract-and-run > /tmp/smoke.log 2>&1
+            "dist/WizNotePlus-${PACKAGE_VERSION}-linux-x86_64.AppImage" --appimage-extract-and-run > /tmp/smoke.log 2>&1
           rc=$?
           set -e
           tail -40 /tmp/smoke.log
@@ -117,12 +156,15 @@ jobs:
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WizNotePlus-linux-x86_64
-          path: dist/WizNotePlus-linux-x86_64.AppImage
+          name: WizNotePlus-${{ needs.prepare.outputs.version }}-linux-x86_64
+          path: dist/WizNotePlus-${{ needs.prepare.outputs.version }}-linux-x86_64.AppImage
 
   windows:
+    needs: prepare
     runs-on: windows-2022
     timeout-minutes: 75
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -218,18 +260,21 @@ jobs:
 
           # Make sure Qt WebEngine support files are alongside the binary.
           Get-ChildItem "$PWD\stage\bin" | Select-Object -ExpandProperty Name
-          Compress-Archive -Path "$PWD\stage\bin", "$PWD\stage\share" -DestinationPath "$PWD\dist\WizNotePlus-windows-x64.zip" -Force
+          Compress-Archive -Path "$PWD\stage\bin", "$PWD\stage\share" -DestinationPath "$PWD\dist\WizNotePlus-$($env:PACKAGE_VERSION)-windows-x64.zip" -Force
           Get-ChildItem dist
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WizNotePlus-windows-x64
-          path: dist/WizNotePlus-windows-x64.zip
+          name: WizNotePlus-${{ needs.prepare.outputs.version }}-windows-x64
+          path: dist/WizNotePlus-${{ needs.prepare.outputs.version }}-windows-x64.zip
 
   macos:
+    needs: prepare
     runs-on: macos-15-intel
     timeout-minutes: 75
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -284,14 +329,14 @@ jobs:
           mkdir -p dist dmg
           cp -R "$APP" dmg/WizNotePlus.app
           ln -sf /Applications dmg/Applications
-          hdiutil create -volname WizNotePlus -srcfolder dmg -ov -format UDZO dist/WizNotePlus-macos-x86_64.dmg
-          ditto -c -k --keepParent "$APP" dist/WizNotePlus-macos-x86_64.zip
+          hdiutil create -volname WizNotePlus -srcfolder dmg -ov -format UDZO "dist/WizNotePlus-${PACKAGE_VERSION}-macos-x86_64.dmg"
+          ditto -c -k --keepParent "$APP" "dist/WizNotePlus-${PACKAGE_VERSION}-macos-x86_64.zip"
           ls -lh dist
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: WizNotePlus-macos-x86_64
+          name: WizNotePlus-${{ needs.prepare.outputs.version }}-macos-x86_64
           path: |
-            dist/WizNotePlus-macos-x86_64.dmg
-            dist/WizNotePlus-macos-x86_64.zip
+            dist/WizNotePlus-${{ needs.prepare.outputs.version }}-macos-x86_64.dmg
+            dist/WizNotePlus-${{ needs.prepare.outputs.version }}-macos-x86_64.zip
