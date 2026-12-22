@@ -85,6 +85,7 @@ set(wiznote_SOURCES
     sync/WizAvatarHost.cpp
     sync/WizKMServer.cpp
     sync/WizKMSync.cpp
+    sync/WizServerSyncAdapter.cpp
     sync/WizAsyncApi.cpp
     sync/WizAvatarUploader.cpp
     sync/WizJSONServerBase.cpp
@@ -288,6 +289,8 @@ set(wiznote_HEADERS
     html/WizGumboHelper.h
     sync/WizKMServer.h
     sync/WizKMSync.h
+    sync/NoteSyncAdapter.h
+    sync/WizServerSyncAdapter.h
     sync/WizAsyncApi.h
     sync/WizAvatarUploader.h
     share/WizSearch.h

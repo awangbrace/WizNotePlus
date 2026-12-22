@@ -124,12 +124,76 @@
         return 'img_' + ts + '_' + hash + '.' + ext;
     }
 
+    /**
+     * Parses optional YAML Frontmatter at line 1 per doc/STANDARD_MARKDOWN_SPEC.md §3.
+     * Preserves unknown custom keys untouched and never mutates the body.
+     */
+    function parseFrontmatter(markdown) {
+        var normalized = String(markdown || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        var lines = normalized.split('\n');
+        if (lines.length === 0 || lines[0].trim() !== '---') {
+            return { hasFrontmatter: false, raw: '', fields: {}, customFields: {}, body: normalized };
+        }
+        var endIdx = -1;
+        for (var i = 1; i < lines.length; i++) {
+            var t = lines[i].trim();
+            if (t === '---' || t === '...') {
+                endIdx = i;
+                break;
+            }
+        }
+        if (endIdx < 0) {
+            return { hasFrontmatter: false, raw: '', fields: {}, customFields: {}, body: normalized };
+        }
+
+        var knownKeys = { title: true, tags: true, starred: true, created: true, updated: true };
+        var fields = {};
+        var customFields = {};
+        for (var j = 1; j < endIdx; j++) {
+            var line = lines[j];
+            if (!line.trim() || /^\s*#/.test(line)) {
+                continue;
+            }
+            var m = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+            if (!m) {
+                continue;
+            }
+            var key = m[1];
+            var rawVal = m[2].trim();
+            var val = rawVal;
+            if (key === 'tags' && /^\[.*\]$/.test(rawVal)) {
+                val = rawVal.slice(1, -1).split(',').map(function (s) {
+                    return s.trim().replace(/^['"]|['"]$/g, '');
+                }).filter(Boolean);
+            } else if (key === 'starred') {
+                val = rawVal.toLowerCase() === 'true';
+            } else {
+                val = rawVal.replace(/^['"]|['"]$/g, '');
+            }
+            fields[key] = val;
+            if (!knownKeys[key]) {
+                customFields[key] = rawVal;
+            }
+        }
+
+        var raw = lines.slice(0, endIdx + 1).join('\n');
+        var body = lines.slice(endIdx + 1).join('\n');
+        return {
+            hasFrontmatter: true,
+            raw: raw,
+            fields: fields,
+            customFields: customFields,
+            body: body
+        };
+    }
+
     root.WizStandardMdCodec = {
         escapeHtml: escapeHtml,
         unescapeHtml: unescapeHtml,
         wrapMarkdownAsWizHtml: wrapMarkdownAsWizHtml,
         extractMarkdownFromWizHtml: extractMarkdownFromWizHtml,
         toggleTaskCheckbox: toggleTaskCheckbox,
-        generateStandardImageFileName: generateStandardImageFileName
+        generateStandardImageFileName: generateStandardImageFileName,
+        parseFrontmatter: parseFrontmatter
     };
 })(typeof window !== 'undefined' ? window : globalThis);

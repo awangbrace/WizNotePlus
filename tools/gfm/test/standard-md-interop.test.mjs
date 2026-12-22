@@ -140,4 +140,15 @@ assert.equal(
 const imgName = codec.generateStandardImageFileName('image/jpeg', new Date(2026, 11, 22, 8, 30, 5), 'a1b2c3');
 assert.equal(imgName, 'img_20261222_083005_a1b2c3.jpg');
 
+// Verify §3 Frontmatter parsing preserves known and unknown custom fields
+const fm = codec.parseFrontmatter(
+    '---\ntitle: 架构设计\n# yaml comment\ntags: [pc, android]\nstarred: true\naliases: [spec]\n---\n# 正文'
+);
+assert.equal(fm.hasFrontmatter, true);
+assert.equal(fm.fields.title, '架构设计');
+assert.deepEqual(Array.from(fm.fields.tags), ['pc', 'android']);
+assert.equal(fm.fields.starred, true);
+assert.equal(fm.customFields.aliases, '[spec]');
+assert.equal(fm.body, '# 正文');
+
 console.log('standard-md-interop.test.mjs: ALL PASSED');
