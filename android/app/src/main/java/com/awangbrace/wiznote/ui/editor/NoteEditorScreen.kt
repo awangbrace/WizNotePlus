@@ -314,8 +314,7 @@ fun NoteEditorScreen(
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             if (bytes != null) {
                 val mime = context.contentResolver.getType(uri) ?: "image/png"
-                val ext = mime.substringAfter("/", "png")
-                val name = "img_${System.currentTimeMillis()}.$ext"
+                val name = WizHtmlMarkdownConverter.generateStandardImageFileName(mime)
                 viewModel.uploadImageForActiveNote(name, mime, bytes) { snippet ->
                     applyMarkdownWrap("\n$snippet\n")
                 }

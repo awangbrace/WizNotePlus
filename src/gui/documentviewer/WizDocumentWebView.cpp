@@ -22,6 +22,7 @@
 #include <QPrintDialog>
 #include <QPrinterInfo>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QProcess>
 #include <QFileSystemWatcher>
 #include <QCommandLineParser>
@@ -29,6 +30,8 @@
 #include <QEventLoop>
 #include <QTextDocument>
 #include <QPointer>
+#include <QDateTime>
+#include <QCryptographicHash>
 #include <cctype>
 
 #include <QApplication>
@@ -238,16 +241,29 @@ WizDocumentWebViewPage* WizDocumentWebView::getPage() {
     return qobject_cast<WizDocumentWebViewPage*>(page());
 }
 
+static QString wizGenStandardMarkdownImageFileName(const QString& strRawExt)
+{
+    QString strExt = strRawExt.toLower();
+    strExt.remove(QRegExp("[^a-z0-9]"));
+    if (strExt.isEmpty())
+        strExt = "png";
+    else if (strExt == "jpeg")
+        strExt = "jpg";
+
+    const QString strTs = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+    const QByteArray seed = (strTs + ":" + WizGenGUIDLowerCaseLetterOnly()).toUtf8();
+    const QString strShortHash = QString::fromLatin1(
+                QCryptographicHash::hash(seed, QCryptographicHash::Sha256).toHex().left(6));
+    return QString("img_%1_%2.%3").arg(strTs, strShortHash, strExt);
+}
+
 static QString wizCopyMarkdownImageFile(const QString& strSourceFile, const QString& strResourcePath)
 {
     QFileInfo info(strSourceFile);
     if (!info.exists() || !info.isFile() || info.size() <= 0)
         return QString();
 
-    QString strExt = info.suffix().toLower();
-    if (strExt.isEmpty())
-        strExt = "png";
-    const QString strFileName = WizGenGUIDLowerCaseLetterOnly() + "." + strExt;
+    const QString strFileName = wizGenStandardMarkdownImageFileName(info.suffix());
     const QString strDestFile = strResourcePath + strFileName;
     if (!QFile::copy(strSourceFile, strDestFile))
     {
@@ -265,7 +281,7 @@ static QString wizSaveClipboardImageToResources(const QImage& image, const QStri
 {
     if (image.isNull())
         return QString();
-    const QString strFileName = WizGenGUIDLowerCaseLetterOnly() + ".png";
+    const QString strFileName = wizGenStandardMarkdownImageFileName("png");
     const QString strDestFile = strResourcePath + strFileName;
     if (!image.save(strDestFile))
     {
@@ -1466,12 +1482,68 @@ void WizDocumentWebView::saveEditingViewDocument(const WIZDOCUMENTDATA &data, bo
                 QString html = ret.toString();
                 if (!html.isEmpty())
                 {
+                    WIZDOCUMENTDATA targetDoc = doc;
+                    if (WizIsMarkdownNote(doc))
+                    {
+                        WIZDOCUMENTDATA latestDoc;
+                        if (m_dbMgr.db(doc.strKbGUID).documentFromGuid(doc.strGUID, latestDoc)
+                                && latestDoc.tDataModified.isValid()
+                                && doc.tDataModified.isValid()
+                                && latestDoc.tDataModified > doc.tDataModified)
+                        {
+                            QMessageBox box(this);
+                            box.setIcon(QMessageBox::Warning);
+                            box.setWindowTitle(tr("Note Conflict Detected"));
+                            box.setText(tr("A newer version of this note was synced while you were editing. How would you like to proceed?"));
+                            QPushButton* btnSaveCopy = box.addButton(tr("Save as Conflict Copy"), QMessageBox::AcceptRole);
+                            QPushButton* btnOverwrite = box.addButton(tr("Overwrite"), QMessageBox::DestructiveRole);
+                            QPushButton* btnReload = box.addButton(tr("Reload Latest"), QMessageBox::RejectRole);
+                            box.setDefaultButton(btnSaveCopy);
+                            box.exec();
+
+                            QAbstractButton* clicked = box.clickedButton();
+                            if (clicked == btnSaveCopy)
+                            {
+                                QString base = doc.strTitle;
+                                if (base.endsWith(".md", Qt::CaseInsensitive))
+                                    base.chop(3);
+                                const QString ts = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
+                                const QString copyTitle = QString("%1 (%2 %3).md")
+                                        .arg(base, QString::fromUtf8("\xe5\x86\xb2\xe7\xaa\x81\xe5\x89\xaf\xe6\x9c\xac"), ts);
+                                WIZDOCUMENTDATA copyDoc;
+                                const bool created = m_dbMgr.db(doc.strKbGUID).createDocumentAndInit(
+                                            html, QString(), 0, copyTitle, copyTitle, doc.strLocation, doc.strURL, copyDoc);
+                                if (created)
+                                    setModified(false);
+                                callback(QVariant(created));
+                                return;
+                            }
+                            else if (clicked == btnReload)
+                            {
+                                setModified(false);
+                                if (view())
+                                    view()->reloadNote();
+                                callback(QVariant(true));
+                                return;
+                            }
+                            else if (clicked == btnOverwrite)
+                            {
+                                targetDoc = latestDoc;
+                            }
+                            else
+                            {
+                                callback(QVariant(false));
+                                return;
+                            }
+                        }
+                    }
+
                     succeeded = true;
                     setModified(false);
                     m_currentNoteHtml = html;
                     WizSaveUnicodeTextToUtf8File(m_strNoteHtmlFileName, m_currentNoteHtml);
                     emit currentHtmlChanged();
-                    Q_EMIT saveDocumentRequested(doc, html, strFileName, 0);
+                    Q_EMIT saveDocumentRequested(targetDoc, html, strFileName, 0);
                     TOLOG("save note done...");
                 }
             }

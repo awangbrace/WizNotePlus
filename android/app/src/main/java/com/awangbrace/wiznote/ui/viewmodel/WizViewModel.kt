@@ -651,8 +651,7 @@ class WizViewModel(
 
     fun resolveConflictSaveCopy() {
         val c = _uiState.value.activeConflict ?: return
-        val base = c.title.removeSuffix(".md")
-        val copyTitle = if (c.isMarkdown) "${base} (冲突副本).md" else "${c.title} (冲突副本)"
+        val copyTitle = WizHtmlMarkdownConverter.formatConflictCopyTitle(c.title, c.isMarkdown)
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, activeConflict = null) }
             runCatching {

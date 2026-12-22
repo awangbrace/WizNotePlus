@@ -31,6 +31,7 @@ sandbox.window.__wizGfmMode = true;
 loadBrowserScript('share/files/wizeditor/dependency/gfm/micromark-gfm.min.js', sandbox);
 loadBrowserScript('share/files/wizeditor/wizGfmRender.js', sandbox);
 loadBrowserScript('share/files/wizeditor/wizSplitView.js', sandbox);
+loadBrowserScript('share/files/wizeditor/wizStandardMdCodec.js', sandbox);
 
 // 1. Verify Standard Markdown Golden Vectors via WizGfmRender
 const goldenMd = [
@@ -90,5 +91,53 @@ assert.equal(headings[1].text, '二级标题');
 assert.equal(headings[1].lineIndex, 6);
 assert.equal(headings[2].text, '三级标题');
 assert.equal(headings[2].lineIndex, 10);
+
+// 3. Verify STANDARD_MARKDOWN_SPEC.md §5 & §7 lossless Round-Trip (all 6 Golden Vectors)
+const codec = sandbox.window.WizStandardMdCodec;
+const goldenVectors = [
+    {
+        name: '1. YAML Frontmatter + comment',
+        md: '---\ntitle: 架构设计\n# yaml comment\ntags: [pc, android]\nstarred: true\n---\n\n# 正文标题'
+    },
+    {
+        name: '2. HTML / generics code preservation',
+        md: '```kotlin\nval html = "<div class=\\"a\\">hi</div>"\nval map: List<Map<String, Int>> = emptyList()\nval ok = a && b < c\n```'
+    },
+    {
+        name: '3. Blank lines & indentation preservation',
+        md: '段落一\n\n\n    4 空格缩进代码\n- 外层列表\n    - 嵌套缩进保留'
+    },
+    {
+        name: '4. Math & Mermaid raw text',
+        md: '行内 $E=mc^2$\n\n$$\n\\sum_{i=1}^{n} x_i\n$$\n\n```mermaid\ngraph TD\n  A --> B\n```'
+    },
+    {
+        name: '5. Relative resource paths',
+        md: '![架构图](index_files/img_20261222_a1b2c3.webp) 与 [设计稿](index_files/spec.pdf)'
+    },
+    {
+        name: '6. Task list preservation',
+        md: '- [ ] 待办一\n- [x] 已完成\n    - [ ] 子待办'
+    }
+];
+
+for (const vec of goldenVectors) {
+    const wrapped = codec.wrapMarkdownAsWizHtml('golden.md', vec.md);
+    const unwrapped = codec.extractMarkdownFromWizHtml(wrapped);
+    assert.equal(unwrapped, vec.md, `Round-trip failed for ${vec.name}`);
+}
+
+// Verify task checkbox toggle only changes target line
+const toggled = codec.toggleTaskCheckbox(outlineSample, 5);
+assert.ok(toggled.includes('- [x] 待办一'), 'toggles target task line');
+assert.equal(
+    toggled.replace('- [x] 待办一', '- [ ] 待办一'),
+    outlineSample,
+    'task toggle must not modify any other byte'
+);
+
+// Verify §4 standard image filename format
+const imgName = codec.generateStandardImageFileName('image/jpeg', new Date(2026, 11, 22, 8, 30, 5), 'a1b2c3');
+assert.equal(imgName, 'img_20261222_083005_a1b2c3.jpg');
 
 console.log('standard-md-interop.test.mjs: ALL PASSED');

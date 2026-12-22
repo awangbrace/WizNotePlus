@@ -118,4 +118,37 @@ class WizHtmlMarkdownConverterTest {
         assertTrue(html.contains("class=\"mermaid\""))
         assertTrue(html.contains("font-size: 18px"))
     }
+
+    @Test
+    fun generatesStandardImageFileNameAndConflictCopyTitle() {
+        val name = WizHtmlMarkdownConverter.generateStandardImageFileName(
+            mimeOrExt = "image/jpeg",
+            timestampMs = 1797897600000L,
+            seed = "test-seed"
+        )
+        assertTrue(
+            "Expected img_<yyyyMMdd_HHmmss>_<6hex>.jpg but got: $name",
+            Regex("""^img_\d{8}_\d{6}_[0-9a-f]{6}\.jpg$""").matches(name)
+        )
+
+        val mdCopy = WizHtmlMarkdownConverter.formatConflictCopyTitle(
+            title = "架构设计.md",
+            isMarkdown = true,
+            timestampMs = 1797897600000L
+        )
+        assertTrue(
+            "Expected timestamped conflict copy .md title but got: $mdCopy",
+            Regex("""^架构设计 \(冲突副本 \d{4}-\d{2}-\d{2} \d{2}:\d{2}\)\.md$""").matches(mdCopy)
+        )
+
+        val htmlCopy = WizHtmlMarkdownConverter.formatConflictCopyTitle(
+            title = "普通笔记",
+            isMarkdown = false,
+            timestampMs = 1797897600000L
+        )
+        assertTrue(
+            "Expected timestamped conflict copy title but got: $htmlCopy",
+            Regex("""^普通笔记 \(冲突副本 \d{4}-\d{2}-\d{2} \d{2}:\d{2}\)$""").matches(htmlCopy)
+        )
+    }
 }

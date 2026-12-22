@@ -28,3 +28,6 @@
 
 ### 方式二：GitHub Actions 自动打包
 本目录已合并至 `WizNotePlus` 仓库的 [`android/`](../README.md)，由根目录的 `.github/workflows/build-multi-platform.yml`（`android` job）自动运行单元测试并构建 Debug APK，产物以 `WizNotePlus-<version>-android-debug.apk` 上传至 Artifacts（打 `v*` 标签时同时发布到 GitHub Release）。
+
+## 通用规范
+- 双端通用标准 Markdown 规范见根目录 [`doc/STANDARD_MARKDOWN_SPEC.md`](../doc/STANDARD_MARKDOWN_SPEC.md)（单一真源）。

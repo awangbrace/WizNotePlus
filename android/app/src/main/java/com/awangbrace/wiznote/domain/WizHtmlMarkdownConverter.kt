@@ -1,5 +1,11 @@
 package com.awangbrace.wiznote.domain
 
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
 data class MarkdownHeading(
     val id: String,
     val level: Int,
@@ -14,6 +20,49 @@ data class MarkdownHeading(
  * interactive task checkboxes, math styling, and customizable typography.
  */
 object WizHtmlMarkdownConverter {
+
+    /**
+     * Generates a cross-platform ASCII-safe image filename per STANDARD_MARKDOWN_SPEC.md §4:
+     * `img_<yyyyMMdd_HHmmss>_<6-char-hex-hash>.<ext>`
+     */
+    fun generateStandardImageFileName(
+        mimeOrExt: String,
+        timestampMs: Long = System.currentTimeMillis(),
+        seed: String = UUID.randomUUID().toString()
+    ): String {
+        val rawExt = mimeOrExt.substringAfter('/', mimeOrExt)
+            .substringAfterLast('.')
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]"), "")
+        val ext = when {
+            rawExt.isEmpty() -> "png"
+            rawExt == "jpeg" -> "jpg"
+            else -> rawExt
+        }
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(timestampMs))
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$timestampMs:$seed".toByteArray(Charsets.UTF_8))
+        val shortHash = digest.take(3).joinToString("") { "%02x".format(it) }
+        return "img_${ts}_${shortHash}.$ext"
+    }
+
+    /**
+     * Formats a conflict copy title per STANDARD_MARKDOWN_SPEC.md §6.1:
+     * `<base> (冲突副本 YYYY-MM-DD HH:mm).md` (or `<title> (冲突副本 YYYY-MM-DD HH:mm)`).
+     */
+    fun formatConflictCopyTitle(
+        title: String,
+        isMarkdown: Boolean,
+        timestampMs: Long = System.currentTimeMillis()
+    ): String {
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(timestampMs))
+        return if (isMarkdown) {
+            val base = title.removeSuffix(".md").removeSuffix(".MD")
+            "$base (冲突副本 $ts).md"
+        } else {
+            "$title (冲突副本 $ts)"
+        }
+    }
 
     private val BODY_REGEX = Regex("""<body[^>]*>([\s\S]*?)</body>""", RegexOption.IGNORE_CASE)
     private val SCRIPT_STYLE_REGEX = Regex("""<(script|style)[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE)
