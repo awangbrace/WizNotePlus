@@ -871,7 +871,9 @@ void WizDocumentWebView::clear()
 
 void WizDocumentWebView::onTimerAutoSaveTimout()
 {
+    m_isAutoSaving = true;
     trySaveDocument(view()->note(), false, [=](const QVariant&){});
+    m_isAutoSaving = false;
 }
 
 void WizDocumentWebView::onTitleEdited(QString strTitle)
@@ -1448,6 +1450,78 @@ void getHtmlBodyStyle(const QString& strHtml, QString& strBodyStyle)
  * @param force weather edit force
  * @param callback callback function after save, 
  */
+enum class WizMarkdownConflictAction
+{
+    ProceedSave,
+    SavedConflictCopy,
+    ReloadedLatest,
+    DeferredOrCancelled
+};
+
+static WizMarkdownConflictAction wizResolveMarkdownSaveConflict(
+        WizDocumentWebView* parent,
+        WizDatabase& db,
+        const WIZDOCUMENTDATA& doc,
+        const QString& html,
+        bool fromAutoSave,
+        WIZDOCUMENTDATA& targetDoc,
+        WIZDOCUMENTDATA& outCopyDoc)
+{
+    targetDoc = doc;
+    if (!WizIsMarkdownNote(doc) || doc.strGUID.isEmpty())
+        return WizMarkdownConflictAction::ProceedSave;
+
+    WIZDOCUMENTDATA latestDoc;
+    if (!db.documentFromGuid(doc.strGUID, latestDoc)
+            || !latestDoc.tDataModified.isValid()
+            || !doc.tDataModified.isValid()
+            || latestDoc.tDataModified <= doc.tDataModified)
+    {
+        return WizMarkdownConflictAction::ProceedSave;
+    }
+
+    if (fromAutoSave)
+    {
+        TOLOG1("WARN: Deferring auto-save due to newer synced version of Markdown note: %1", doc.strTitle);
+        return WizMarkdownConflictAction::DeferredOrCancelled;
+    }
+
+    QMessageBox box(parent);
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle(QObject::tr("Note Conflict Detected"));
+    box.setText(QObject::tr("A newer version of this note was synced while you were editing. How would you like to proceed?"));
+    QPushButton* btnSaveCopy = box.addButton(QObject::tr("Save as Conflict Copy"), QMessageBox::AcceptRole);
+    QPushButton* btnOverwrite = box.addButton(QObject::tr("Overwrite"), QMessageBox::DestructiveRole);
+    QPushButton* btnReload = box.addButton(QObject::tr("Reload Latest"), QMessageBox::RejectRole);
+    box.setDefaultButton(btnSaveCopy);
+    box.exec();
+
+    QAbstractButton* clicked = box.clickedButton();
+    if (clicked == btnSaveCopy)
+    {
+        QString base = doc.strTitle;
+        if (base.endsWith(".md", Qt::CaseInsensitive))
+            base.chop(3);
+        const QString ts = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
+        const QString copyTitle = QString("%1 (%2 %3).md")
+                .arg(base, QString::fromUtf8("\xe5\x86\xb2\xe7\xaa\x81\xe5\x89\xaf\xe6\x9c\xac"), ts);
+        const bool created = db.createDocumentAndInit(
+                    html, QString(), 0, copyTitle, copyTitle, doc.strLocation, doc.strURL, outCopyDoc);
+        return created ? WizMarkdownConflictAction::SavedConflictCopy
+                       : WizMarkdownConflictAction::DeferredOrCancelled;
+    }
+    if (clicked == btnReload)
+    {
+        return WizMarkdownConflictAction::ReloadedLatest;
+    }
+    if (clicked == btnOverwrite)
+    {
+        targetDoc = latestDoc;
+        return WizMarkdownConflictAction::ProceedSave;
+    }
+    return WizMarkdownConflictAction::DeferredOrCancelled;
+}
+
 void WizDocumentWebView::saveEditingViewDocument(const WIZDOCUMENTDATA &data, bool force, std::function<void(const QVariant &)> callback)
 {
     //FIXME: remove me, just for find a image losses bug.
@@ -1460,6 +1534,7 @@ void WizDocumentWebView::saveEditingViewDocument(const WIZDOCUMENTDATA &data, bo
     }
 
     WIZDOCUMENTDATA doc = data;
+    const bool fromAutoSave = m_isAutoSaving;
 
     isModified([=](bool modified) {
         if (!force)
@@ -1483,59 +1558,29 @@ void WizDocumentWebView::saveEditingViewDocument(const WIZDOCUMENTDATA &data, bo
                 if (!html.isEmpty())
                 {
                     WIZDOCUMENTDATA targetDoc = doc;
-                    if (WizIsMarkdownNote(doc))
+                    WIZDOCUMENTDATA copyDoc;
+                    const WizMarkdownConflictAction action = wizResolveMarkdownSaveConflict(
+                                this, m_dbMgr.db(doc.strKbGUID), doc, html, fromAutoSave, targetDoc, copyDoc);
+                    if (action == WizMarkdownConflictAction::SavedConflictCopy)
                     {
-                        WIZDOCUMENTDATA latestDoc;
-                        if (m_dbMgr.db(doc.strKbGUID).documentFromGuid(doc.strGUID, latestDoc)
-                                && latestDoc.tDataModified.isValid()
-                                && doc.tDataModified.isValid()
-                                && latestDoc.tDataModified > doc.tDataModified)
-                        {
-                            QMessageBox box(this);
-                            box.setIcon(QMessageBox::Warning);
-                            box.setWindowTitle(tr("Note Conflict Detected"));
-                            box.setText(tr("A newer version of this note was synced while you were editing. How would you like to proceed?"));
-                            QPushButton* btnSaveCopy = box.addButton(tr("Save as Conflict Copy"), QMessageBox::AcceptRole);
-                            QPushButton* btnOverwrite = box.addButton(tr("Overwrite"), QMessageBox::DestructiveRole);
-                            QPushButton* btnReload = box.addButton(tr("Reload Latest"), QMessageBox::RejectRole);
-                            box.setDefaultButton(btnSaveCopy);
-                            box.exec();
-
-                            QAbstractButton* clicked = box.clickedButton();
-                            if (clicked == btnSaveCopy)
-                            {
-                                QString base = doc.strTitle;
-                                if (base.endsWith(".md", Qt::CaseInsensitive))
-                                    base.chop(3);
-                                const QString ts = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
-                                const QString copyTitle = QString("%1 (%2 %3).md")
-                                        .arg(base, QString::fromUtf8("\xe5\x86\xb2\xe7\xaa\x81\xe5\x89\xaf\xe6\x9c\xac"), ts);
-                                WIZDOCUMENTDATA copyDoc;
-                                const bool created = m_dbMgr.db(doc.strKbGUID).createDocumentAndInit(
-                                            html, QString(), 0, copyTitle, copyTitle, doc.strLocation, doc.strURL, copyDoc);
-                                if (created)
-                                    setModified(false);
-                                callback(QVariant(created));
-                                return;
-                            }
-                            else if (clicked == btnReload)
-                            {
-                                setModified(false);
-                                if (view())
-                                    view()->reloadNote();
-                                callback(QVariant(true));
-                                return;
-                            }
-                            else if (clicked == btnOverwrite)
-                            {
-                                targetDoc = latestDoc;
-                            }
-                            else
-                            {
-                                callback(QVariant(false));
-                                return;
-                            }
-                        }
+                        setModified(false);
+                        if (view())
+                            view()->viewNote(copyDoc, true);
+                        callback(QVariant(true));
+                        return;
+                    }
+                    if (action == WizMarkdownConflictAction::ReloadedLatest)
+                    {
+                        setModified(false);
+                        if (view())
+                            view()->reloadNote();
+                        callback(QVariant(true));
+                        return;
+                    }
+                    if (action == WizMarkdownConflictAction::DeferredOrCancelled)
+                    {
+                        callback(QVariant(false));
+                        return;
                     }
 
                     succeeded = true;
@@ -1572,6 +1617,7 @@ void WizDocumentWebView::saveReadingViewDocument(const WIZDOCUMENTDATA &data, bo
 {
     Q_UNUSED(force);
     const WIZDOCUMENTDATA doc = data;
+    const bool fromAutoSave = m_isAutoSaving;
 
     QString strScript = QString("WizReader.closeDocument();");
     page()->runJavaScript(strScript, [=](const QVariant& vRet) {
@@ -1585,7 +1631,31 @@ void WizDocumentWebView::saveReadingViewDocument(const WIZDOCUMENTDATA &data, bo
                 QString strFileName = m_mapFile.value(doc.strGUID);
                 if (!strFileName.isEmpty())
                 {
-                    Q_EMIT saveDocumentRequested(doc, strHtml, strFileName, 0);
+                    WIZDOCUMENTDATA targetDoc = doc;
+                    WIZDOCUMENTDATA copyDoc;
+                    const WizMarkdownConflictAction action = wizResolveMarkdownSaveConflict(
+                                this, m_dbMgr.db(doc.strKbGUID), doc, strHtml, fromAutoSave, targetDoc, copyDoc);
+                    if (action == WizMarkdownConflictAction::SavedConflictCopy)
+                    {
+                        if (view())
+                            view()->viewNote(copyDoc, true);
+                        callback(true);
+                        return;
+                    }
+                    if (action == WizMarkdownConflictAction::ReloadedLatest)
+                    {
+                        if (view())
+                            view()->reloadNote();
+                        callback(true);
+                        return;
+                    }
+                    if (action == WizMarkdownConflictAction::DeferredOrCancelled)
+                    {
+                        callback(false);
+                        return;
+                    }
+
+                    Q_EMIT saveDocumentRequested(targetDoc, strHtml, strFileName, 0);
                 }
             }
         }
@@ -1638,6 +1708,7 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     QString strJsYamlJS = QUrl::fromLocalFile(strHtmlEditorPath + "dependency/js-yaml/js-yaml.min.js").toString();
     QString strGfmMicromarkJS = QUrl::fromLocalFile(strHtmlEditorPath + "dependency/gfm/micromark-gfm.min.js").toString();
     QString strGfmRenderJS = QUrl::fromLocalFile(strHtmlEditorPath + "wizGfmRender.js").toString();
+    QString strStandardMdCodecJS = QUrl::fromLocalFile(strHtmlEditorPath + "wizStandardMdCodec.js").toString();
     //
 #ifdef DEBUG_EDITOR
     QString strEditorJS = "http://192.168.1.73:8080/libs/wizEditor/wizEditorForMac.js";
@@ -1656,6 +1727,7 @@ void WizDocumentWebView::getAllEditorScriptAndStyleFileName(std::map<QString, QS
     files[strJsYamlJS] = "";
     files[strGfmMicromarkJS] = "";
     files[strGfmRenderJS] = "";
+    files[strStandardMdCodecJS] = "";
     //
     /*
      *

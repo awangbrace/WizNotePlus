@@ -1,4 +1,4 @@
-﻿#ifndef WIZDOCUMENTWEBVIEW_H
+#ifndef WIZDOCUMENTWEBVIEW_H
 #define WIZDOCUMENTWEBVIEW_H
 
 #include <QWebEngineView>
@@ -204,6 +204,7 @@ private:
     QMap<QString, QString> m_mapFile;
 
     QTimer m_timerAutoSave;
+    bool m_isAutoSaving = false;
     WizEditorMode m_currentEditorMode;
     quint64 m_editorGeneration;
     bool m_bNewNote;

@@ -14,7 +14,9 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
 import android.os.Build
 import android.os.Environment
 import android.print.PrintAttributes
@@ -313,9 +315,10 @@ fun NoteEditorScreen(
         if (uri != null) {
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             if (bytes != null) {
-                val mime = context.contentResolver.getType(uri) ?: "image/png"
-                val name = WizHtmlMarkdownConverter.generateStandardImageFileName(mime)
-                viewModel.uploadImageForActiveNote(name, mime, bytes) { snippet ->
+                val rawMime = context.contentResolver.getType(uri) ?: "image/png"
+                val (uploadBytes, uploadMime) = compressImageIfNeeded(bytes, rawMime)
+                val name = WizHtmlMarkdownConverter.generateStandardImageFileName(uploadMime)
+                viewModel.uploadImageForActiveNote(name, uploadMime, uploadBytes) { snippet ->
                     applyMarkdownWrap("\n$snippet\n")
                 }
             }
@@ -1401,4 +1404,77 @@ private fun WizNoteWebView(
             webView.loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null)
         }
     )
+}
+
+/**
+ * Resizes images whose longest edge exceeds 2048px and compresses them to WebP
+ * (quality 85%) per doc/STANDARD_MARKDOWN_SPEC.md §4.3. Falls back to original
+ * bytes for animated/vector formats (GIF, SVG) or if decoding fails.
+ */
+@Suppress("DEPRECATION")
+private fun compressImageIfNeeded(
+    originalBytes: ByteArray,
+    mimeType: String,
+    maxLongEdgePx: Int = 2048,
+    quality: Int = 85
+): Pair<ByteArray, String> {
+    val lowerMime = mimeType.lowercase()
+    if (lowerMime.contains("gif") || lowerMime.contains("svg")) {
+        return originalBytes to mimeType
+    }
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(originalBytes, 0, originalBytes.size, bounds)
+        val srcW = bounds.outWidth
+        val srcH = bounds.outHeight
+        if (srcW <= 0 || srcH <= 0) {
+            return@runCatching originalBytes to mimeType
+        }
+
+        val longEdge = maxOf(srcW, srcH)
+        var sampleSize = 1
+        while (longEdge / (sampleSize * 2) >= maxLongEdgePx) {
+            sampleSize *= 2
+        }
+
+        val decoded = BitmapFactory.decodeByteArray(
+            originalBytes,
+            0,
+            originalBytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        ) ?: return@runCatching originalBytes to mimeType
+
+        val decodedLongEdge = maxOf(decoded.width, decoded.height)
+        val needsResize = decodedLongEdge > maxLongEdgePx
+        val finalBitmap = if (needsResize) {
+            val scale = maxLongEdgePx.toFloat() / decodedLongEdge.toFloat()
+            val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                if (it !== decoded) decoded.recycle()
+            }
+        } else {
+            decoded
+        }
+
+        val out = ByteArrayOutputStream()
+        val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            Bitmap.CompressFormat.WEBP
+        }
+        val ok = finalBitmap.compress(format, quality, out)
+        finalBitmap.recycle()
+
+        if (!ok) {
+            originalBytes to mimeType
+        } else {
+            val compressed = out.toByteArray()
+            if (needsResize || compressed.size < originalBytes.size) {
+                compressed to "image/webp"
+            } else {
+                originalBytes to mimeType
+            }
+        }
+    }.getOrDefault(originalBytes to mimeType)
 }

@@ -1,6 +1,7 @@
 package com.awangbrace.wiznote.ui.viewmodel
 
 import com.awangbrace.wiznote.domain.WebArticleClipper
+import com.awangbrace.wiznote.domain.WizHtmlMarkdownConverter
 
 import android.content.Context
 import android.net.Uri
