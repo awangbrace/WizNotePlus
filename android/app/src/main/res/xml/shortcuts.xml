@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_markdown_note"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_new_note_short"
+        android:shortcutLongLabel="@string/shortcut_new_note_long">
+        <intent
+            android:action="com.awangbrace.wiznote.ACTION_NEW_MD_NOTE"
+            android:targetPackage="com.awangbrace.wiznote"
+            android:targetClass="com.awangbrace.wiznote.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="search_notes"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_search_short"
+        android:shortcutLongLabel="@string/shortcut_search_long">
+        <intent
+            android:action="com.awangbrace.wiznote.ACTION_SEARCH_NOTES"
+            android:targetPackage="com.awangbrace.wiznote"
+            android:targetClass="com.awangbrace.wiznote.MainActivity" />
+    </shortcut>
+</shortcuts>

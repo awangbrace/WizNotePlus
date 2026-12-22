@@ -4,7 +4,7 @@ forked from [WizTeam/WizQTClient](https://github.com/WizTeam/WizQTClient)
 
 README **中文** | [English](doc/README-en.md)
 
-> 本仓库包含私有服务器 TLS 修复与 Linux / Windows / macOS 三平台 CI 打包，
+> 本仓库包含私有服务器 TLS 修复、[`android/`](android/README.md) 原生 Android 客户端（v1.3.3）以及 Linux / Windows / macOS / Android 全平台 CI 打包，
 > 说明见 [RESEARCH.md](RESEARCH.md)。
 
 **为知笔记 Plus** 是一款基于云服务的跨平台个人知识管理工具。

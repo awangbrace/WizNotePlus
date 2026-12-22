@@ -1,0 +1,1215 @@
+package com.awangbrace.wiznote.ui.home
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.awangbrace.wiznote.data.local.FolderEntity
+import com.awangbrace.wiznote.data.local.NoteEntity
+import com.awangbrace.wiznote.data.repository.SharedImagePayload
+import com.awangbrace.wiznote.ui.viewmodel.NoteFilter
+import com.awangbrace.wiznote.ui.viewmodel.NoteSortOrder
+import com.awangbrace.wiznote.ui.viewmodel.PendingShareDraft
+import com.awangbrace.wiznote.ui.viewmodel.ScreenRoute
+import com.awangbrace.wiznote.ui.viewmodel.WizUiState
+import com.awangbrace.wiznote.ui.viewmodel.WizViewModel
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+data class FolderTreeNode(
+    val path: String,
+    val name: String,
+    val depth: Int,
+    val ownNoteCount: Int,
+    val totalNoteCount: Int,
+    val children: List<FolderTreeNode>
+) {
+    val hasChildren: Boolean get() = children.isNotEmpty()
+}
+
+internal fun buildFolderTree(folders: List<FolderEntity>): List<FolderTreeNode> {
+    class MutableNode(
+        val path: String,
+        val name: String,
+        val depth: Int,
+        var ownCount: Int = 0,
+        val children: LinkedHashMap<String, MutableNode> = linkedMapOf()
+    )
+
+    val roots = linkedMapOf<String, MutableNode>()
+
+    for (folder in folders) {
+        val segments = folder.path.trim('/').split('/').filter { it.isNotBlank() }
+        if (segments.isEmpty()) continue
+
+        var currentMap = roots
+        var currentPath = "/"
+        var lastNode: MutableNode? = null
+
+        segments.forEachIndexed { idx, seg ->
+            currentPath += "$seg/"
+            val node = currentMap.getOrPut(currentPath) {
+                MutableNode(path = currentPath, name = seg, depth = idx)
+            }
+            lastNode = node
+            currentMap = node.children
+        }
+        lastNode?.ownCount = folder.noteCount
+    }
+
+    fun toImmutable(node: MutableNode): FolderTreeNode {
+        val childList = node.children.values
+            .sortedBy { it.name.lowercase(Locale.getDefault()) }
+            .map { toImmutable(it) }
+        val total = node.ownCount + childList.sumOf { it.totalNoteCount }
+        return FolderTreeNode(
+            path = node.path,
+            name = node.name,
+            depth = node.depth,
+            ownNoteCount = node.ownCount,
+            totalNoteCount = total,
+            children = childList
+        )
+    }
+
+    return roots.values
+        .sortedBy { it.name.lowercase(Locale.getDefault()) }
+        .map { toImmutable(it) }
+}
+
+private fun flattenVisibleTree(
+    nodes: List<FolderTreeNode>,
+    expandedMap: Map<String, Boolean>,
+    out: MutableList<FolderTreeNode> = mutableListOf()
+): List<FolderTreeNode> {
+    for (node in nodes) {
+        out.add(node)
+        if (node.hasChildren && expandedMap[node.path] == true) {
+            flattenVisibleTree(node.children, expandedMap, out)
+        }
+    }
+    return out
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(
+    viewModel: WizViewModel,
+    uiState: WizUiState
+) {
+    val folders by viewModel.folders.collectAsState()
+    val tags by viewModel.tags.collectAsState()
+    val notes by viewModel.notes.collectAsState()
+    val pendingUploadCount by viewModel.pendingUploadCount.collectAsState()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+
+    var showSearch by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showCreateNoteDialog by remember { mutableStateOf(false) }
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
+    var createFolderParent by remember { mutableStateOf("/") }
+    var renameTargetFolder by remember { mutableStateOf<FolderTreeNode?>(null) }
+    var moveTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
+    var deleteTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
+
+    val expandedFolders = remember { mutableStateMapOf<String, Boolean>() }
+    val folderTree = remember(folders) { buildFolderTree(folders) }
+    val visibleNodes = flattenVisibleTree(folderTree, expandedFolders)
+
+    val displayedNotes = uiState.searchResults ?: notes
+
+    LaunchedEffect(uiState.shortcutOpenNewNote) {
+        if (uiState.shortcutOpenNewNote) {
+            showCreateNoteDialog = true
+            viewModel.consumeShortcutNewNote()
+        }
+    }
+    LaunchedEffect(uiState.shortcutOpenSearch) {
+        if (uiState.shortcutOpenSearch) {
+            showSearch = true
+            viewModel.consumeShortcutSearch()
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(modifier = Modifier.width(308.dp)) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = viewModel.sessionStore.displayName.ifBlank { viewModel.sessionStore.userId },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = viewModel.sessionStore.serverUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                HorizontalDivider()
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 8.dp, horizontal = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    item {
+                        NavigationDrawerItem(
+                            icon = { Icon(Icons.Default.Description, null) },
+                            label = { Text("全部笔记", fontWeight = FontWeight.Medium) },
+                            badge = {
+                                val total = folderTree.sumOf { it.totalNoteCount }
+                                if (total > 0) Text(total.toString())
+                            },
+                            selected = uiState.activeFilter is NoteFilter.All,
+                            onClick = {
+                                viewModel.selectCategory(null)
+                                scope.launch { drawerState.close() }
+                            }
+                        )
+                    }
+                    item {
+                        NavigationDrawerItem(
+                            icon = { Icon(Icons.Default.Star, null, tint = MaterialTheme.colorScheme.tertiary) },
+                            label = { Text("星标收藏", fontWeight = FontWeight.Medium) },
+                            selected = uiState.activeFilter is NoteFilter.Starred,
+                            onClick = {
+                                viewModel.selectStarred()
+                                scope.launch { drawerState.close() }
+                            }
+                        )
+                    }
+
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "目录（长按可重命名）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            val anyExpanded = expandedFolders.values.any { it }
+                            if (folderTree.any { it.hasChildren }) {
+                                Text(
+                                    text = if (anyExpanded) "全部收起" else "全部展开",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.clickable {
+                                        if (anyExpanded) {
+                                            expandedFolders.clear()
+                                        } else {
+                                            fun expandAll(list: List<FolderTreeNode>) {
+                                                list.forEach {
+                                                    if (it.hasChildren) {
+                                                        expandedFolders[it.path] = true
+                                                        expandAll(it.children)
+                                                    }
+                                                }
+                                            }
+                                            expandAll(folderTree)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    items(visibleNodes, key = { it.path }) { node ->
+                        val isExpanded = expandedFolders[node.path] == true
+                        val isSelected = uiState.selectedCategory == node.path
+                        FolderTreeRow(
+                            node = node,
+                            isExpanded = isExpanded,
+                            isSelected = isSelected,
+                            onToggleExpand = {
+                                expandedFolders[node.path] = !isExpanded
+                            },
+                            onSelect = {
+                                viewModel.selectCategory(node.path)
+                                scope.launch { drawerState.close() }
+                            },
+                            onLongClick = {
+                                renameTargetFolder = node
+                            }
+                        )
+                    }
+
+                    if (tags.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "标签",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                        items(tags, key = { "tag_${it.tagGuid}" }) { tag ->
+                            val selected = (uiState.activeFilter as? NoteFilter.Tag)?.tagGuid == tag.tagGuid
+                            NavigationDrawerItem(
+                                icon = { Icon(Icons.Default.Label, null, modifier = Modifier.size(18.dp)) },
+                                label = { Text(tag.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                selected = selected,
+                                onClick = {
+                                    viewModel.selectTag(tag)
+                                    scope.launch { drawerState.close() }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Default.CreateNewFolder, null) },
+                    label = { Text("新建文件夹") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        createFolderParent = uiState.selectedCategory ?: "/"
+                        showCreateFolderDialog = true
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                )
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Default.Settings, null) },
+                    label = { Text("服务器与证书设置") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.navigateTo(ScreenRoute.SETTINGS)
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                )
+            }
+        }
+    ) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        if (showSearch) {
+                            OutlinedTextField(
+                                value = uiState.searchQuery,
+                                onValueChange = { viewModel.updateSearch(it) },
+                                placeholder = { Text("搜索笔记标题或正文...") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            val titleText = when (val f = uiState.activeFilter) {
+                                is NoteFilter.All -> "全部笔记"
+                                is NoteFilter.Starred -> "星标收藏"
+                                is NoteFilter.Tag -> "# ${f.name}"
+                                is NoteFilter.Category -> f.path.trim('/').split('/').lastOrNull { it.isNotBlank() } ?: "全部笔记"
+                            }
+                            Text(
+                                text = titleText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                            Icon(Icons.Default.Menu, contentDescription = "目录")
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            if (showSearch) {
+                                showSearch = false
+                                viewModel.updateSearch("")
+                            } else {
+                                showSearch = true
+                            }
+                        }) {
+                            Icon(
+                                imageVector = if (showSearch) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = "搜索"
+                            )
+                        }
+                        Box {
+                            IconButton(onClick = { showSortMenu = true }) {
+                                Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "排序")
+                            }
+                            DropdownMenu(
+                                expanded = showSortMenu,
+                                onDismissRequest = { showSortMenu = false }
+                            ) {
+                                NoteSortOrder.entries.forEach { order ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (uiState.sortOrder == order) "✓ ${order.label}" else order.label,
+                                                fontWeight = if (uiState.sortOrder == order) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = {
+                                            showSortMenu = false
+                                            viewModel.setSortOrder(order)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(onClick = { viewModel.syncAll(full = false) }, enabled = !uiState.isSyncing) {
+                            Icon(Icons.Default.Refresh, contentDescription = "增量同步")
+                        }
+                    }
+                )
+            },
+            floatingActionButton = {
+                FloatingActionButton(onClick = { showCreateNoteDialog = true }) {
+                    Icon(Icons.Default.Add, contentDescription = "新建笔记")
+                }
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (uiState.isSyncing) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                if (pendingUploadCount > 0) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.syncAll(full = false) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.CloudUpload,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "有 $pendingUploadCount 篇离线编辑待上传，点击立即同步",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                    }
+                }
+
+                if (!uiState.errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = uiState.errorMessage,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                } else if (!uiState.statusMessage.isNullOrBlank()) {
+                    Text(
+                        text = uiState.statusMessage,
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                }
+
+                if (displayedNotes.isEmpty() && !uiState.isSyncing) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (uiState.searchQuery.isNotBlank()) "未找到匹配的笔记" else "当前目录下暂无笔记，点击右下角 + 新建",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(displayedNotes, key = { it.docGuid }) { note ->
+                            NoteCard(
+                                note = note,
+                                onClick = { viewModel.openNote(note) },
+                                onToggleStar = { viewModel.toggleStar(note) },
+                                onMove = { moveTargetNote = note },
+                                onDelete = { deleteTargetNote = note }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateNoteDialog) {
+        CreateNoteDialog(
+            defaultCategory = uiState.selectedCategory ?: folders.firstOrNull()?.path ?: "/My Notes/",
+            onDismiss = { showCreateNoteDialog = false },
+            onConfirm = { title, category, asMarkdown ->
+                showCreateNoteDialog = false
+                viewModel.createNewNote(title, category, asMarkdown)
+            }
+        )
+    }
+
+    if (showCreateFolderDialog) {
+        CreateFolderDialog(
+            defaultParent = createFolderParent,
+            onDismiss = { showCreateFolderDialog = false },
+            onConfirm = { parent, child ->
+                showCreateFolderDialog = false
+                viewModel.createFolder(parent, child)
+            }
+        )
+    }
+
+    renameTargetFolder?.let { target ->
+        RenameFolderDialog(
+            node = target,
+            onDismiss = { renameTargetFolder = null },
+            onCreateSubfolder = {
+                renameTargetFolder = null
+                createFolderParent = target.path
+                showCreateFolderDialog = true
+            },
+            onConfirmRename = { newName ->
+                renameTargetFolder = null
+                viewModel.renameFolder(target.path, newName)
+            }
+        )
+    }
+
+    moveTargetNote?.let { target ->
+        MoveNoteFolderDialog(
+            noteTitle = target.title,
+            currentCategory = target.category,
+            folders = folders.map { it.path }.distinct().sorted(),
+            onDismiss = { moveTargetNote = null },
+            onSelectFolder = { dest ->
+                moveTargetNote = null
+                viewModel.moveNote(target.docGuid, dest)
+            }
+        )
+    }
+
+    deleteTargetNote?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTargetNote = null },
+            title = { Text("删除笔记") },
+            text = { Text("确定要删除「${target.title}」吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTargetNote = null
+                    viewModel.deleteNoteById(target.docGuid)
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargetNote = null }) { Text("取消") }
+            }
+        )
+    }
+
+    val homeContext = LocalContext.current
+    uiState.pendingShareDraft?.let { draft ->
+        ShareQuickCaptureDialog(
+            draft = draft,
+            folders = folders.map { it.path }.distinct().sorted().ifEmpty { listOf("/My Notes/") },
+            defaultCategory = uiState.selectedCategory ?: "/My Notes/",
+            onRetryClip = { url -> viewModel.clipPendingShareUrl(url, homeContext) },
+            onUseRawText = { viewModel.restoreRawShareText() },
+            onDismiss = { viewModel.dismissShareDraft() },
+            onSave = { title, category, body, images, remoteImgs, srcUrl, localizeImgs ->
+                viewModel.saveSharedQuickNote(
+                    title = title,
+                    category = category,
+                    markdownBody = body,
+                    images = images,
+                    remoteImageUrls = remoteImgs,
+                    sourcePageUrl = srcUrl,
+                    localizeRemoteImages = localizeImgs,
+                    openAfterSave = true
+                )
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FolderTreeRow(
+    node: FolderTreeNode,
+    isExpanded: Boolean,
+    isSelected: Boolean,
+    onToggleExpand: () -> Unit,
+    onSelect: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val bgColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
+    val contentColor = if (isSelected) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val indentDp = (node.depth * 18).dp
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .background(bgColor)
+            .combinedClickable(onClick = onSelect, onLongClick = onLongClick)
+            .padding(start = 6.dp + indentDp, end = 14.dp, top = 6.dp, bottom = 6.dp)
+    ) {
+        if (node.depth > 0) {
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(18.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+        }
+
+        if (node.hasChildren) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onToggleExpand)
+            ) {
+                Icon(
+                    imageVector = if (isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                    contentDescription = if (isExpanded) "收起子目录" else "展开子目录",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        } else {
+            Spacer(modifier = Modifier.width(28.dp))
+        }
+
+        Icon(
+            imageVector = if (node.hasChildren && isExpanded) Icons.Default.FolderOpen else Icons.Default.Folder,
+            contentDescription = null,
+            tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+
+        Spacer(modifier = Modifier.width(10.dp))
+
+        Text(
+            text = node.name,
+            color = contentColor,
+            style = if (node.depth == 0) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+            fontWeight = if (node.depth == 0 || isSelected) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+
+        if (node.totalNoteCount > 0) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                else MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Text(
+                    text = node.totalNoteCount.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoteCard(
+    note: NoteEntity,
+    onClick: () -> Unit,
+    onToggleStar: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val dateStr = remember(note.modified) {
+        if (note.modified > 0) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(note.modified))
+        } else {
+            ""
+        }
+    }
+
+    Card(
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = note.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (note.hasPendingUpload) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Default.CloudUpload,
+                        contentDescription = "待上传",
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                if (note.attachmentCount > 0) {
+                    Icon(
+                        imageVector = Icons.Default.AttachFile,
+                        contentDescription = "附件",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                }
+                IconButton(onClick = onToggleStar, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = if (note.isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                        contentDescription = "星标",
+                        tint = if (note.isStarred) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                if (note.isMarkdown) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    AssistChip(
+                        onClick = onClick,
+                        label = { Text("MD", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "更多操作", modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
+                            text = { Text("移动到目录") },
+                            onClick = {
+                                menuExpanded = false
+                                onMove()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                            text = { Text("删除笔记", color = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (note.abstractText.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = note.abstractText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(end = 8.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp)
+            ) {
+                Text(
+                    text = note.category.trim('/').replace("/", " / ").ifBlank { "根目录" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = dateStr,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenameFolderDialog(
+    node: FolderTreeNode,
+    onDismiss: () -> Unit,
+    onCreateSubfolder: () -> Unit,
+    onConfirmRename: (String) -> Unit
+) {
+    var newName by remember { mutableStateOf(node.name) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("管理目录「${node.name}」") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("重命名为") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                TextButton(onClick = onCreateSubfolder) {
+                    Icon(Icons.Default.CreateNewFolder, null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("在此目录下新建子文件夹")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirmRename(newName) },
+                enabled = newName.isNotBlank() && newName != node.name
+            ) {
+                Text("保存名称")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+fun MoveNoteFolderDialog(
+    noteTitle: String,
+    currentCategory: String,
+    folders: List<String>,
+    onDismiss: () -> Unit,
+    onSelectFolder: (String) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("移动「$noteTitle」至目录", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.height(300.dp)
+            ) {
+                items(folders) { path ->
+                    val selected = path == currentCategory
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else Color.Transparent
+                            )
+                            .clickable { onSelectFolder(path) }
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                    ) {
+                        Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = path.trim('/').replace("/", " / ").ifBlank { "/" },
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun ShareQuickCaptureDialog(
+    draft: PendingShareDraft,
+    folders: List<String>,
+    defaultCategory: String,
+    onRetryClip: (String) -> Unit,
+    onUseRawText: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (
+        title: String,
+        category: String,
+        body: String,
+        images: List<SharedImagePayload>,
+        remoteImageUrls: List<String>,
+        sourcePageUrl: String?,
+        localizeRemoteImages: Boolean
+    ) -> Unit
+) {
+    val context = LocalContext.current
+    var title by remember(draft.suggestedTitle) { mutableStateOf(draft.suggestedTitle) }
+    var category by remember(defaultCategory) { mutableStateOf(defaultCategory) }
+    var body by remember(draft.textBody) { mutableStateOf(draft.textBody) }
+    var localizeRemoteImages by remember(draft.detectedUrl) { mutableStateOf(true) }
+    var folderMenuExpanded by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (draft.detectedUrl != null) "微信 / 网页剪藏保存" else "速记保存到 WizNote") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (draft.isClipping) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text(
+                            text = draft.clipStatus ?: "正在抓取微信/网页正文...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                } else if (!draft.clipError.isNullOrBlank()) {
+                    Text(
+                        text = draft.clipError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                } else if (!draft.clipStatus.isNullOrBlank()) {
+                    Text(
+                        text = draft.clipStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                if (draft.detectedUrl != null && !draft.isClipping) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { onRetryClip(draft.detectedUrl) }) {
+                            Text("重新抓取正文")
+                        }
+                        if (draft.textBody != draft.originalTextBody) {
+                            TextButton(onClick = onUseRawText) {
+                                Text("仅保留链接")
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("笔记标题 (.md)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Box {
+                    OutlinedTextField(
+                        value = category,
+                        onValueChange = { category = it },
+                        label = { Text("保存目录") },
+                        singleLine = true,
+                        trailingIcon = {
+                            IconButton(onClick = { folderMenuExpanded = true }) {
+                                Icon(Icons.Default.Edit, contentDescription = "选择目录")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    DropdownMenu(
+                        expanded = folderMenuExpanded,
+                        onDismissRequest = { folderMenuExpanded = false }
+                    ) {
+                        folders.forEach { path ->
+                            DropdownMenuItem(
+                                text = { Text(path.trim('/').replace("/", " / ")) },
+                                onClick = {
+                                    category = path
+                                    folderMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text("正文内容（标准 Markdown）") },
+                    minLines = 4,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (draft.clippedRemoteImages.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { localizeRemoteImages = !localizeRemoteImages }
+                    ) {
+                        androidx.compose.material3.Checkbox(
+                            checked = localizeRemoteImages,
+                            onCheckedChange = { localizeRemoteImages = it }
+                        )
+                        Text(
+                            text = "本地化保存 ${draft.clippedRemoteImages.size} 张文章图片（防外链失效）",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+                if (draft.imageUris.isNotEmpty()) {
+                    Text(
+                        text = "已附带 ${draft.imageUris.size} 张分享图片（保存时自动上传并嵌入正文）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !draft.isClipping,
+                onClick = {
+                    val payloads = draft.imageUris.mapIndexedNotNull { idx, uri ->
+                        runCatching {
+                            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            if (bytes != null) {
+                                val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                                val ext = mime.substringAfter("/", "jpg")
+                                SharedImagePayload(
+                                    fileName = "share_${System.currentTimeMillis()}_$idx.$ext",
+                                    mimeType = mime,
+                                    bytes = bytes
+                                )
+                            } else null
+                        }.getOrNull()
+                    }
+                    onSave(
+                        title.ifBlank { draft.suggestedTitle },
+                        category,
+                        body,
+                        payloads,
+                        draft.clippedRemoteImages,
+                        draft.detectedUrl,
+                        localizeRemoteImages
+                    )
+                }
+            ) {
+                Text("立即保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun CreateNoteDialog(
+    defaultCategory: String,
+    onDismiss: () -> Unit,
+    onConfirm: (title: String, category: String, asMarkdown: Boolean) -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf(defaultCategory) }
+    var asMarkdown by remember { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新建笔记") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("标题") },
+                    placeholder = { Text("例如：周报.md") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("目录") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = asMarkdown, onCheckedChange = { asMarkdown = it })
+                    Text("Markdown 笔记（自动附加 .md 后缀）")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(title, category, asMarkdown) }) {
+                Text("创建")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun CreateFolderDialog(
+    defaultParent: String,
+    onDismiss: () -> Unit,
+    onConfirm: (parent: String, child: String) -> Unit
+) {
+    var parent by remember { mutableStateOf(defaultParent) }
+    var child by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新建文件夹") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = parent,
+                    onValueChange = { parent = it },
+                    label = { Text("父目录") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = child,
+                    onValueChange = { child = it },
+                    label = { Text("文件夹名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(parent, child) },
+                enabled = child.isNotBlank()
+            ) {
+                Text("创建")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}

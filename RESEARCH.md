@@ -32,16 +32,17 @@ TLS 握手失败，客户端随后静默回退到官方 `https://as.wiz.cn`，�
 3. 重新编译；登录框选择「登录到私有服务器/WizBox」，服务器地址填
    `https://<host>:<port>`（必须带 `https://` 前缀，见上游 issue #264）。
 
-## 2. 三平台 CI 打包
+## 2. 全平台 CI 打包
 
-工作流：`.github/workflows/build-multi-platform.yml`（push 到 `main` 或手动
+工作流：`.github/workflows/build-multi-platform.yml`（push 到 `main`、标签 `v*` 或手动
 `workflow_dispatch`），job 为 `linux`（ubuntu-22.04）、`windows`
-（windows-2022）、`macos`（macos-15-intel），产物通过
+（windows-2022）、`macos`（macos-15-intel）、`android`（ubuntu-latest），产物通过
 `actions/upload-artifact` 上传：
 
-- Linux：`WizNotePlus-linux-x86_64`（AppImage）
-- Windows：`WizNotePlus-windows-x64`（zip，`bin/` + `share/`）
-- macOS：`WizNotePlus-macos-x86_64`（dmg + zip）
+- Linux：`WizNotePlus-<version>-linux-x86_64`（AppImage）
+- Windows：`WizNotePlus-<version>-windows-x64`（zip，`bin/` + `share/`）
+- macOS：`WizNotePlus-<version>-macos-x86_64`（dmg + zip）
+- Android：`WizNotePlus-<version>-android-debug`（Debug APK，源码位于 `android/`）
 
 ### Linux AppImage
 

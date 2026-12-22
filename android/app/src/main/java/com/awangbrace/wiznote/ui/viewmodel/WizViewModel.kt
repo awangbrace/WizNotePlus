@@ -1,0 +1,785 @@
+package com.awangbrace.wiznote.ui.viewmodel
+
+import com.awangbrace.wiznote.domain.WebArticleClipper
+
+import android.content.Context
+import android.net.Uri
+import com.awangbrace.wiznote.ui.util.WebViewHtmlFetcher
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.awangbrace.wiznote.data.api.AttachmentDto
+import com.awangbrace.wiznote.data.api.HistoryVersionDto
+import com.awangbrace.wiznote.data.api.NoteConflictException
+import com.awangbrace.wiznote.data.api.WizHttpClientFactory
+import com.awangbrace.wiznote.data.local.FolderEntity
+import com.awangbrace.wiznote.data.local.TagEntity
+import com.awangbrace.wiznote.data.local.NoteEntity
+import com.awangbrace.wiznote.data.local.SessionStore
+import com.awangbrace.wiznote.data.repository.SharedImagePayload
+import com.awangbrace.wiznote.data.repository.WizRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import java.io.File
+import kotlinx.coroutines.launch
+
+enum class ScreenRoute { LOGIN, HOME, EDITOR, SETTINGS }
+
+sealed interface NoteFilter {
+    data object All : NoteFilter
+    data object Starred : NoteFilter
+    data class Category(val path: String) : NoteFilter
+    data class Tag(val tagGuid: String, val name: String) : NoteFilter
+}
+
+enum class NoteSortOrder(val label: String) {
+    MODIFIED_DESC("按修改时间（新→旧）"),
+    MODIFIED_ASC("按修改时间（旧→新）"),
+    CREATED_DESC("按创建时间（新→旧）"),
+    TITLE_ASC("按标题（A→Z）")
+}
+
+data class PendingShareDraft(
+    val suggestedTitle: String,
+    val textBody: String,
+    val imageUris: List<Uri> = emptyList(),
+    val detectedUrl: String? = WebArticleClipper.extractFirstUrl(textBody),
+    val originalTextBody: String = textBody,
+    val isClipping: Boolean = false,
+    val clippedRemoteImages: List<String> = emptyList(),
+    val clipStatus: String? = null,
+    val clipError: String? = null
+)
+
+data class PendingConflict(
+    val docGuid: String,
+    val title: String,
+    val category: String,
+    val content: String,
+    val isMarkdown: Boolean,
+    val remoteModified: Long
+)
+
+data class WizUiState(
+    val route: ScreenRoute = ScreenRoute.LOGIN,
+    val isLoading: Boolean = false,
+    val isSyncing: Boolean = false,
+    val errorMessage: String? = null,
+    val statusMessage: String? = null,
+    val selectedCategory: String? = null,
+    val sortOrder: NoteSortOrder = NoteSortOrder.MODIFIED_DESC,
+    val searchQuery: String = "",
+    val searchResults: List<NoteEntity>? = null,
+    val activeNote: NoteEntity? = null,
+    val cachedNoteCount: Int = 0,
+    val pendingShareDraft: PendingShareDraft? = null,
+    val activeConflict: PendingConflict? = null,
+    val activeFilter: NoteFilter = NoteFilter.All,
+    val activeAttachments: List<AttachmentDto> = emptyList(),
+    val activeHistory: List<HistoryVersionDto> = emptyList(),
+    val shortcutOpenNewNote: Boolean = false,
+    val shortcutOpenSearch: Boolean = false
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class WizViewModel(
+    val sessionStore: SessionStore,
+    val httpFactory: WizHttpClientFactory,
+    private val repository: WizRepository
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        WizUiState(
+            route = if (sessionStore.isLoggedIn) ScreenRoute.HOME else ScreenRoute.LOGIN
+        )
+    )
+    val uiState: StateFlow<WizUiState> = _uiState.asStateFlow()
+
+    private val selectedCategoryFlow = MutableStateFlow<String?>(null)
+    private val activeFilterFlow = MutableStateFlow<NoteFilter>(NoteFilter.All)
+    private val sortOrderFlow = MutableStateFlow(NoteSortOrder.MODIFIED_DESC)
+
+    val folders: StateFlow<List<FolderEntity>> = repository.observeFolders()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val tags: StateFlow<List<TagEntity>> = repository.observeTags()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val pendingUploadCount: StateFlow<Int> = repository.observePendingCount()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+
+    val notes: StateFlow<List<NoteEntity>> = combine(
+        activeFilterFlow.flatMapLatest { filter ->
+            when (filter) {
+                is NoteFilter.All -> repository.observeAllNotes()
+                is NoteFilter.Starred -> repository.observeStarredNotes()
+                is NoteFilter.Category -> repository.observeNotesByCategory(filter.path)
+                is NoteFilter.Tag -> repository.observeNotesByTag(filter.tagGuid)
+            }
+        },
+        sortOrderFlow
+    ) { list, sort ->
+        val comparator = when (sort) {
+            NoteSortOrder.MODIFIED_DESC -> compareByDescending<NoteEntity> { it.isStarred }.thenByDescending { it.modified }
+            NoteSortOrder.MODIFIED_ASC -> compareByDescending<NoteEntity> { it.isStarred }.thenBy { it.modified }
+            NoteSortOrder.CREATED_DESC -> compareByDescending<NoteEntity> { it.isStarred }.thenByDescending { it.created }
+            NoteSortOrder.TITLE_ASC -> compareByDescending<NoteEntity> { it.isStarred }.thenBy { it.title.lowercase() }
+        }
+        list.sortedWith(comparator)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    init {
+        if (sessionStore.isLoggedIn) {
+            syncAll(full = true)
+        }
+    }
+
+    fun clearBanner() {
+        _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+    }
+
+    fun setSortOrder(order: NoteSortOrder) {
+        sortOrderFlow.value = order
+        _uiState.update { it.copy(sortOrder = order) }
+    }
+
+    fun receiveShareDraft(draft: PendingShareDraft, context: Context? = null) {
+        val url = draft.detectedUrl ?: WebArticleClipper.extractFirstUrl(draft.textBody)
+        val normalized = draft.copy(
+            detectedUrl = url,
+            originalTextBody = draft.textBody,
+            isClipping = url != null
+        )
+        _uiState.update {
+            it.copy(
+                route = if (sessionStore.isLoggedIn) ScreenRoute.HOME else it.route,
+                pendingShareDraft = normalized
+            )
+        }
+        if (url != null) {
+            clipPendingShareUrl(url, context)
+        }
+    }
+
+    fun clipPendingShareUrl(url: String, context: Context? = null) {
+        viewModelScope.launch {
+            _uiState.update { state ->
+                val cur = state.pendingShareDraft ?: return@update state
+                state.copy(pendingShareDraft = cur.copy(isClipping = true, clipError = null, clipStatus = "正在抓取网页/微信正文..."))
+            }
+            val fallback: (suspend () -> String?)? = context?.let { ctx ->
+                { WebViewHtmlFetcher.fetchRenderedHtml(ctx, url) }
+            }
+            runCatching {
+                repository.clipWebArticle(url, fallback)
+            }.onSuccess { clipped ->
+                _uiState.update { state ->
+                    val cur = state.pendingShareDraft ?: return@update state
+                    val safeTitle = clipped.title.replace("/", "_").take(80).let {
+                        if (it.endsWith(".md", true)) it else "$it.md"
+                    }
+                    state.copy(
+                        pendingShareDraft = cur.copy(
+                            suggestedTitle = safeTitle,
+                            textBody = clipped.markdown,
+                            isClipping = false,
+                            clippedRemoteImages = clipped.remoteImageUrls,
+                            clipStatus = "已抓取正文（检测到 ${clipped.remoteImageUrls.size} 张图片）",
+                            clipError = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val cur = state.pendingShareDraft ?: return@update state
+                    state.copy(
+                        pendingShareDraft = cur.copy(
+                            isClipping = false,
+                            clipStatus = null,
+                            clipError = err.message ?: "正文抓取失败，已保留原链接"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun clipUrlIntoActiveNote(url: String, context: Context) {
+        val note = _uiState.value.activeNote ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null, statusMessage = "正在抓取网页/微信正文并本地化图片...") }
+            runCatching {
+                repository.clipUrlIntoExistingNote(note.docGuid, url) {
+                    WebViewHtmlFetcher.fetchRenderedHtml(context, url)
+                }
+            }.onSuccess { outcome ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        activeNote = outcome.note,
+                        statusMessage = "已抓取正文并本地化图片"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = "正文抓取失败: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun restoreRawShareText() {
+        _uiState.update { state ->
+            val cur = state.pendingShareDraft ?: return@update state
+            state.copy(
+                pendingShareDraft = cur.copy(
+                    textBody = cur.originalTextBody,
+                    clippedRemoteImages = emptyList(),
+                    clipStatus = "已切换回原始分享文本",
+                    clipError = null
+                )
+            )
+        }
+    }
+
+    fun dismissShareDraft() {
+        _uiState.update { it.copy(pendingShareDraft = null) }
+    }
+
+    fun saveSharedQuickNote(
+        title: String,
+        category: String,
+        markdownBody: String,
+        images: List<SharedImagePayload>,
+        remoteImageUrls: List<String> = emptyList(),
+        sourcePageUrl: String? = null,
+        localizeRemoteImages: Boolean = true,
+        openAfterSave: Boolean = true
+    ) {
+        viewModelScope.launch {
+            val savingMsg = if (localizeRemoteImages && remoteImageUrls.isNotEmpty()) {
+                "正在保存笔记并本地化 ${remoteImageUrls.size} 张图片..."
+            } else {
+                null
+            }
+            _uiState.update { it.copy(isLoading = true, errorMessage = null, statusMessage = savingMsg, pendingShareDraft = null) }
+            runCatching {
+                repository.saveSharedQuickNote(
+                    title = title,
+                    category = category,
+                    markdownBody = markdownBody,
+                    images = images,
+                    remoteImageUrls = remoteImageUrls,
+                    sourcePageUrl = sourcePageUrl,
+                    localizeRemoteImages = localizeRemoteImages
+                )
+            }.onSuccess { outcome ->
+                val msg = when {
+                    outcome.queuedOffline -> "已离线暂存速记，联网后自动同步"
+                    localizeRemoteImages && remoteImageUrls.isNotEmpty() -> "已剪藏正文并本地化图片到 $category"
+                    else -> "速记已保存到 $category"
+                }
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        activeNote = if (openAfterSave) outcome.note else it.activeNote,
+                        route = if (openAfterSave) ScreenRoute.EDITOR else ScreenRoute.HOME,
+                        statusMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isLoading = false, errorMessage = "速记保存失败: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun login(
+        serverUrl: String,
+        userId: String,
+        password: String,
+        trustSelfSigned: Boolean,
+        forcePrivateServerUrl: Boolean,
+        customCaPem: String?
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching {
+                repository.login(
+                    serverUrl = serverUrl,
+                    userId = userId,
+                    password = password,
+                    trustSelfSigned = trustSelfSigned,
+                    forcePrivateServerUrl = forcePrivateServerUrl,
+                    customCaPem = customCaPem
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(isLoading = false, route = ScreenRoute.HOME) }
+                syncAll(full = true)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = err.message ?: "登录失败，请检查服务器地址、证书配置或账号密码"
+                    )
+                }
+            }
+        }
+    }
+
+    fun syncAll(full: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+            runCatching {
+                val scopeCategory = if (full) null else selectedCategoryFlow.value
+                repository.syncFoldersAndNotes(scopeCategory)
+            }.onSuccess { flushedCount ->
+                val count = repository.getCachedNoteCount()
+                val msg = if (flushedCount > 0) "已同步 $flushedCount 篇离线待上传笔记" else null
+                _uiState.update {
+                    it.copy(isSyncing = false, cachedNoteCount = count, statusMessage = msg ?: it.statusMessage)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isSyncing = false, errorMessage = "同步失败: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun selectCategory(category: String?) {
+        selectedCategoryFlow.value = category
+        val filter = if (category == null) NoteFilter.All else NoteFilter.Category(category)
+        activeFilterFlow.value = filter
+        _uiState.update {
+            it.copy(
+                selectedCategory = category,
+                activeFilter = filter,
+                searchQuery = "",
+                searchResults = null
+            )
+        }
+    }
+
+    fun selectStarred() {
+        selectedCategoryFlow.value = null
+        activeFilterFlow.value = NoteFilter.Starred
+        _uiState.update {
+            it.copy(
+                selectedCategory = null,
+                activeFilter = NoteFilter.Starred,
+                searchQuery = "",
+                searchResults = null
+            )
+        }
+    }
+
+    fun selectTag(tag: TagEntity) {
+        selectedCategoryFlow.value = null
+        val filter = NoteFilter.Tag(tag.tagGuid, tag.name)
+        activeFilterFlow.value = filter
+        _uiState.update {
+            it.copy(
+                selectedCategory = null,
+                activeFilter = filter,
+                searchQuery = "",
+                searchResults = null
+            )
+        }
+    }
+
+    fun toggleStar(note: NoteEntity) {
+        viewModelScope.launch {
+            val next = !note.isStarred
+            repository.toggleStar(note.docGuid, next)
+            _uiState.update { state ->
+                state.copy(
+                    activeNote = if (state.activeNote?.docGuid == note.docGuid) {
+                        state.activeNote.copy(isStarred = next)
+                    } else state.activeNote
+                )
+            }
+        }
+    }
+
+    fun loadActiveNoteAttachments() {
+        val docGuid = _uiState.value.activeNote?.docGuid ?: return
+        viewModelScope.launch {
+            val list = repository.getNoteAttachments(docGuid)
+            _uiState.update { it.copy(activeAttachments = list) }
+        }
+    }
+
+    fun downloadAttachment(att: AttachmentDto, cacheDir: File, onReady: (File) -> Unit) {
+        val docGuid = _uiState.value.activeNote?.docGuid ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.downloadAttachmentToFile(docGuid, att, cacheDir) }
+                .onSuccess { file ->
+                    _uiState.update { it.copy(isLoading = false, statusMessage = "已下载附件: ${file.name}") }
+                    onReady(file)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoading = false, errorMessage = "下载附件失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun loadActiveNoteHistory() {
+        val docGuid = _uiState.value.activeNote?.docGuid ?: return
+        viewModelScope.launch {
+            val list = repository.getHistoryVersions(docGuid)
+            _uiState.update { it.copy(activeHistory = list) }
+        }
+    }
+
+    suspend fun fetchImageBytes(url: String): ByteArray? = repository.fetchImageBytes(url)
+
+    fun requestShortcutNewNote() {
+        _uiState.update { it.copy(route = ScreenRoute.HOME, shortcutOpenNewNote = true) }
+    }
+
+    fun consumeShortcutNewNote() {
+        _uiState.update { it.copy(shortcutOpenNewNote = false) }
+    }
+
+    fun requestShortcutSearch() {
+        _uiState.update { it.copy(route = ScreenRoute.HOME, shortcutOpenSearch = true) }
+    }
+
+    fun consumeShortcutSearch() {
+        _uiState.update { it.copy(shortcutOpenSearch = false) }
+    }
+
+    fun updateSearch(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        if (query.isBlank()) {
+            _uiState.update { it.copy(searchResults = null) }
+            return
+        }
+        viewModelScope.launch {
+            runCatching { repository.searchNotes(query) }
+                .onSuccess { results -> _uiState.update { it.copy(searchResults = results) } }
+                .onFailure { err -> _uiState.update { it.copy(errorMessage = "搜索失败: ${err.message}") } }
+        }
+    }
+
+    fun createFolder(parent: String, child: String) {
+        if (child.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+            runCatching { repository.createFolder(parent, child) }
+                .onSuccess {
+                    _uiState.update { it.copy(isSyncing = false, statusMessage = "已创建文件夹: $child") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isSyncing = false, errorMessage = "创建文件夹失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun renameFolder(oldCategory: String, newName: String) {
+        if (newName.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+            runCatching { repository.renameFolder(oldCategory, newName) }
+                .onSuccess {
+                    if (selectedCategoryFlow.value == oldCategory) {
+                        selectedCategoryFlow.value = null
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isSyncing = false,
+                            selectedCategory = selectedCategoryFlow.value,
+                            statusMessage = "目录已重命名为: $newName"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isSyncing = false, errorMessage = "重命名失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun moveNote(docGuid: String, targetCategory: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.moveNote(docGuid, targetCategory) }
+                .onSuccess { outcome ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            activeNote = if (it.activeNote?.docGuid == docGuid) outcome.note else it.activeNote,
+                            statusMessage = if (outcome.queuedOffline) "已离线标记移动至 $targetCategory" else "已移动到 $targetCategory"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoading = false, errorMessage = "移动失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun openNote(note: NoteEntity) {
+        _uiState.update {
+            it.copy(
+                activeNote = note,
+                route = ScreenRoute.EDITOR,
+                isLoading = true,
+                errorMessage = null,
+                activeConflict = null
+            )
+        }
+        viewModelScope.launch {
+            runCatching { repository.loadNoteDetail(note.docGuid, forceRefresh = true) }
+                .onSuccess { full ->
+                    _uiState.update { it.copy(activeNote = full, isLoading = false) }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = if (note.htmlContent != null) {
+                                "离线模式：显示本地缓存 (${err.message})"
+                            } else {
+                                "加载笔记失败: ${err.message}"
+                            }
+                        )
+                    }
+                }
+        }
+    }
+
+    fun createNewNote(title: String, category: String, asMarkdown: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            val initialBody = if (asMarkdown) "# ${title.removeSuffix(".md")}\n\n" else "<p></p>"
+            runCatching {
+                repository.createNote(
+                    title = title.ifBlank { "未命名笔记" },
+                    category = category.ifBlank { "/My Notes/" },
+                    bodyText = initialBody,
+                    asMarkdown = asMarkdown
+                )
+            }.onSuccess { outcome ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        activeNote = outcome.note,
+                        route = ScreenRoute.EDITOR,
+                        statusMessage = if (outcome.queuedOffline) "离线新建成功（联网后自动上传）" else "已新建笔记"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isLoading = false, errorMessage = "新建笔记失败: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun saveActiveNote(
+        title: String,
+        category: String,
+        content: String,
+        isMarkdown: Boolean,
+        forceOverwrite: Boolean = false
+    ) {
+        val current = _uiState.value.activeNote ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null, activeConflict = null) }
+            runCatching {
+                repository.saveNote(
+                    docGuid = current.docGuid,
+                    title = title,
+                    category = category,
+                    content = content,
+                    isMarkdown = isMarkdown,
+                    forceOverwrite = forceOverwrite
+                )
+            }.onSuccess { outcome ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        activeNote = outcome.note,
+                        statusMessage = if (outcome.queuedOffline) {
+                            "网络不可用：已存入本地待同步队列"
+                        } else {
+                            "已保存到服务器"
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                if (err is NoteConflictException) {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            activeConflict = PendingConflict(
+                                docGuid = current.docGuid,
+                                title = title,
+                                category = category,
+                                content = content,
+                                isMarkdown = isMarkdown,
+                                remoteModified = err.remoteModified
+                            )
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(isLoading = false, errorMessage = "保存失败: ${err.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun resolveConflictForceOverwrite() {
+        val c = _uiState.value.activeConflict ?: return
+        saveActiveNote(c.title, c.category, c.content, c.isMarkdown, forceOverwrite = true)
+    }
+
+    fun resolveConflictSaveCopy() {
+        val c = _uiState.value.activeConflict ?: return
+        val base = c.title.removeSuffix(".md")
+        val copyTitle = if (c.isMarkdown) "${base} (冲突副本).md" else "${c.title} (冲突副本)"
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, activeConflict = null) }
+            runCatching {
+                repository.createNote(copyTitle, c.category, c.content, c.isMarkdown)
+            }.onSuccess { outcome ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        activeNote = outcome.note,
+                        statusMessage = "已另存为冲突副本：$copyTitle"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoading = false, errorMessage = "另存副本失败: ${err.message}") }
+            }
+        }
+    }
+
+    fun resolveConflictReloadServer() {
+        val current = _uiState.value.activeNote ?: return
+        _uiState.update { it.copy(activeConflict = null) }
+        openNote(current)
+    }
+
+    fun dismissConflict() {
+        _uiState.update { it.copy(activeConflict = null) }
+    }
+
+    fun deleteActiveNote() {
+        val current = _uiState.value.activeNote ?: return
+        deleteNoteById(current.docGuid, navigateHome = true)
+    }
+
+    fun deleteNoteById(docGuid: String, navigateHome: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.deleteNote(docGuid) }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            activeNote = if (it.activeNote?.docGuid == docGuid) null else it.activeNote,
+                            route = if (navigateHome) ScreenRoute.HOME else it.route,
+                            statusMessage = "已删除笔记"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isLoading = false, errorMessage = "删除失败: ${err.message}")
+                    }
+                }
+        }
+    }
+
+    fun uploadImageForActiveNote(
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        onUploaded: (markdownSnippet: String) -> Unit
+    ) {
+        val current = _uiState.value.activeNote ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching {
+                repository.uploadImageResource(current.docGuid, fileName, mimeType, bytes)
+            }.onSuccess { res ->
+                val relativePath = "index_files/${res.name.ifBlank { fileName }}"
+                onUploaded("![]($relativePath)")
+                _uiState.update { it.copy(isLoading = false, statusMessage = "图片已上传: ${res.name}") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoading = false, errorMessage = "图片上传失败: ${err.message}") }
+            }
+        }
+    }
+
+    fun noteViewBaseUrl(docGuid: String): String = repository.noteViewBaseUrl(docGuid)
+
+    fun navigateTo(route: ScreenRoute) {
+        _uiState.update { it.copy(route = route, errorMessage = null, statusMessage = null) }
+        if (route == ScreenRoute.SETTINGS) {
+            viewModelScope.launch {
+                val count = repository.getCachedNoteCount()
+                _uiState.update { it.copy(cachedNoteCount = count) }
+            }
+        }
+    }
+
+    fun updateTlsSettings(
+        serverUrl: String,
+        trustSelfSigned: Boolean,
+        forcePrivateServerUrl: Boolean,
+        customCaPem: String?
+    ) {
+        sessionStore.serverUrl = serverUrl
+        sessionStore.trustSelfSigned = trustSelfSigned
+        sessionStore.forcePrivateServerUrl = forcePrivateServerUrl
+        sessionStore.customCaPem = customCaPem
+        httpFactory.invalidate()
+        _uiState.update { it.copy(statusMessage = "连接与证书配置已保存") }
+    }
+
+    fun clearLocalCache() {
+        viewModelScope.launch {
+            repository.clearLocalCache()
+            _uiState.update { it.copy(cachedNoteCount = 0, statusMessage = "本地缓存已清除") }
+        }
+    }
+
+    fun logout() {
+        viewModelScope.launch {
+            repository.clearLocalCache()
+            sessionStore.clearSession(keepServerAndAccount = true)
+            httpFactory.invalidate()
+            _uiState.update {
+                WizUiState(route = ScreenRoute.LOGIN)
+            }
+        }
+    }
+
+    class Factory(
+        private val sessionStore: SessionStore,
+        private val httpFactory: WizHttpClientFactory,
+        private val repository: WizRepository
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            WizViewModel(sessionStore, httpFactory, repository) as T
+    }
+}

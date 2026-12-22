@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WizNote Plus</string>
+    <string name="shortcut_new_note_short">新建 MD</string>
+    <string name="shortcut_new_note_long">新建 Markdown 笔记</string>
+    <string name="shortcut_search_short">搜索笔记</string>
+    <string name="shortcut_search_long">快速搜索 WizNote 笔记</string>
+</resources>

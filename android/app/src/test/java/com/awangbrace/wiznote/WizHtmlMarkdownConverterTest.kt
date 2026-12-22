@@ -1,0 +1,121 @@
+package com.awangbrace.wiznote
+
+import com.awangbrace.wiznote.domain.WizHtmlMarkdownConverter
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WizHtmlMarkdownConverterTest {
+
+    @Test
+    fun detectsMarkdownTitleSuffix() {
+        assertTrue(WizHtmlMarkdownConverter.isMarkdownTitle("架构设计.md"))
+        assertTrue(WizHtmlMarkdownConverter.isMarkdownTitle("NOTES.MD"))
+        assertFalse(WizHtmlMarkdownConverter.isMarkdownTitle("普通富文本笔记"))
+    }
+
+    @Test
+    fun roundTripsStandardMarkdownGoldenVectors() {
+        val original = """
+            ---
+            title: 架构设计
+            # yaml comment should not break round-trip
+            tags: [android, markdown]
+            starred: true
+            ---
+
+            # 一级标题
+
+            正文包含行内公式 ${'$'}E=mc^2${'$'} 以及相对图片 ![架构图](index_files/img_20261222_a1b2c3.webp) 和 [设计稿](index_files/spec.pdf)。
+
+            ```kotlin
+            // HTML & generics preservation
+            val html = "<div class=\"a\">hello</div>"
+            val map: List<Map<String, Int>> = emptyList()
+            val ok = a && b < c
+            ```
+
+            $$
+            \sum_{i=1}^{n} x_i
+            $$
+
+            ```mermaid
+            graph TD
+              A[PC] --> B[Standard MD]
+              C[Android] --> B
+            ```
+
+            - [ ] 待办一
+            - [x] 已完成
+                - 嵌套缩进保留
+        """.trimIndent()
+
+        val html = WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml("golden.md", original)
+        val extracted = WizHtmlMarkdownConverter.extractMarkdownFromWizHtml(html)
+        assertEquals(original, extracted)
+    }
+
+    @Test
+    fun extractsHeadingsWithExactLineAndCharOffsetSkippingFrontmatterAndCode() {
+        val md = """
+            ---
+            title: Demo
+            # YAML 注释不应进入目录
+            ---
+            # 一级标题
+            - [ ] 待办一
+            ## 二级标题
+            ```kotlin
+            # 代码中的注释不应进入目录
+            ```
+            ### 三级标题
+        """.trimIndent()
+
+        val headings = WizHtmlMarkdownConverter.extractHeadings(md)
+        assertEquals(3, headings.size)
+
+        assertEquals("一级标题", headings[0].text)
+        assertEquals(4, headings[0].lineIndex)
+        assertTrue(md.substring(headings[0].charOffset).startsWith("# 一级标题"))
+
+        assertEquals("二级标题", headings[1].text)
+        assertEquals(6, headings[1].lineIndex)
+        assertTrue(md.substring(headings[1].charOffset).startsWith("## 二级标题"))
+
+        assertEquals("三级标题", headings[2].text)
+        assertEquals(10, headings[2].lineIndex)
+        assertTrue(md.substring(headings[2].charOffset).startsWith("### 三级标题"))
+
+        // Verify task checkbox toggle still targets exact line index with frontmatter present
+        val toggled = WizHtmlMarkdownConverter.toggleTaskCheckbox(md, 5)
+        assertTrue(toggled.contains("- [x] 待办一"))
+    }
+
+    @Test
+    fun rendersFrontmatterCardTableCodeCardAndMermaid() {
+        val md = """
+            ---
+            title: Spec
+            tags: [md, sync]
+            ---
+            # Demo
+            - [x] Done
+            ```mermaid
+            graph LR
+              A --> B
+            ```
+            | A | B |
+            | --- | --- |
+            | 1 | 2 |
+        """.trimIndent()
+        val html = WizHtmlMarkdownConverter.renderMarkdownToPreviewHtml(md, isDark = false, fontSizePx = 18)
+        assertTrue(html.contains("frontmatter-card"))
+        assertTrue(html.contains("<dt>title</dt><dd>Spec</dd>"))
+        assertTrue(html.contains("<h1 id=\"h-0\">Demo</h1>"))
+        assertTrue(html.contains("<table>"))
+        assertTrue(html.contains("type=\"checkbox\" checked"))
+        assertTrue(html.contains("class=\"mermaid\""))
+        assertTrue(html.contains("font-size: 18px"))
+    }
+}
