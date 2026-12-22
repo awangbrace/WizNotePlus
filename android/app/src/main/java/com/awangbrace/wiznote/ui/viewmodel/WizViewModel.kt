@@ -16,8 +16,10 @@ import com.awangbrace.wiznote.data.api.WizHttpClientFactory
 import com.awangbrace.wiznote.data.local.FolderEntity
 import com.awangbrace.wiznote.data.local.TagEntity
 import com.awangbrace.wiznote.data.local.NoteEntity
+import com.awangbrace.wiznote.data.local.SavedAccount
 import com.awangbrace.wiznote.data.local.SessionStore
 import com.awangbrace.wiznote.data.repository.SharedImagePayload
+import com.awangbrace.wiznote.data.repository.WizAccountTransferManager
 import com.awangbrace.wiznote.data.repository.WizRepository
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -326,6 +328,7 @@ class WizViewModel(
                     customCaPem = customCaPem
                 )
             }.onSuccess {
+                sessionStore.saveOrUpdateCurrentAccount()
                 _uiState.update { it.copy(isLoading = false, route = ScreenRoute.HOME) }
                 syncAll(full = true)
             }.onFailure { err ->
@@ -769,6 +772,107 @@ class WizViewModel(
             httpFactory.invalidate()
             _uiState.update {
                 WizUiState(route = ScreenRoute.LOGIN)
+            }
+        }
+    }
+
+    fun getSavedAccounts(): List<SavedAccount> = sessionStore.getSavedAccounts()
+
+    fun getOtherSavedAccounts(): List<SavedAccount> = sessionStore.getOtherSavedAccounts()
+
+    fun switchToAccount(account: SavedAccount) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching {
+                sessionStore.saveOrUpdateCurrentAccount()
+                repository.clearLocalCache()
+                sessionStore.activateSavedAccount(account)
+                httpFactory.invalidate()
+                if (account.token.isNullOrBlank() || account.kbGuid.isBlank()) {
+                    repository.login(
+                        serverUrl = account.serverUrl,
+                        userId = account.userId,
+                        password = account.password,
+                        trustSelfSigned = account.trustSelfSigned,
+                        forcePrivateServerUrl = account.forcePrivateServerUrl,
+                        customCaPem = sessionStore.customCaPem
+                    )
+                    sessionStore.saveOrUpdateCurrentAccount()
+                }
+            }.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        route = ScreenRoute.HOME,
+                        statusMessage = "已切换到账号：${account.label}"
+                    )
+                }
+                syncAll(full = true)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        route = ScreenRoute.LOGIN,
+                        errorMessage = "切换账号失败：${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeSavedAccount(accountId: String) {
+        sessionStore.removeSavedAccount(accountId)
+        _uiState.update { it.copy(statusMessage = "已移除保存的账号") }
+    }
+
+    fun loadTargetAccountFolders(
+        target: SavedAccount,
+        onResult: (List<String>) -> Unit
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                WizAccountTransferManager.listTargetFolders(target, sessionStore)
+            }.onSuccess { folders ->
+                onResult(folders)
+            }.onFailure {
+                onResult(listOf("/My Notes/"))
+            }
+        }
+    }
+
+    fun transferActiveNoteToAccount(
+        target: SavedAccount,
+        targetCategory: String,
+        move: Boolean,
+        onDone: (() -> Unit)? = null
+    ) {
+        val note = _uiState.value.activeNote ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching {
+                WizAccountTransferManager.transferNote(
+                    sourceRepo = repository,
+                    sessionStore = sessionStore,
+                    note = note,
+                    target = target,
+                    targetCategory = targetCategory,
+                    move = move
+                )
+            }.onSuccess {
+                val action = if (move) "移动" else "复制"
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        activeNote = if (move) null else it.activeNote,
+                        route = if (move) ScreenRoute.HOME else it.route,
+                        statusMessage = "已${action}到 ${target.label} ($targetCategory)"
+                    )
+                }
+                onDone?.invoke()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isLoading = false, errorMessage = "跨账号传输失败：${err.message}")
+                }
             }
         }
     }

@@ -34,7 +34,9 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.RadioButton
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -185,6 +187,7 @@ fun NoteEditorScreen(
     val folders by viewModel.folders.collectAsState()
     var showMoveDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showAccountTransferDialog by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showAttachmentsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
@@ -454,6 +457,14 @@ fun NoteEditorScreen(
                                         val adapter = wv.createPrintDocumentAdapter(jobName)
                                         pm.print(jobName, adapter, PrintAttributes.Builder().build())
                                     }
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.DriveFileMove, null) },
+                                text = { Text("复制 / 移动到其他账号...") },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showAccountTransferDialog = true
                                 }
                             )
                             DropdownMenuItem(
@@ -866,6 +877,91 @@ fun NoteEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showAccountTransferDialog && note != null) {
+        val otherAccounts = remember { viewModel.getOtherSavedAccounts() }
+        var selectedAccount by remember { mutableStateOf(otherAccounts.firstOrNull()) }
+        var targetFolder by remember { mutableStateOf("/My Notes/") }
+        var targetFolders by remember { mutableStateOf<List<String>>(listOf("/My Notes/")) }
+        var isMoveMode by remember { mutableStateOf(false) }
+
+        LaunchedEffect(selectedAccount?.id) {
+            val acc = selectedAccount ?: return@LaunchedEffect
+            viewModel.loadTargetAccountFolders(acc) { loaded ->
+                targetFolders = loaded
+                if (targetFolder !in loaded && loaded.isNotEmpty()) {
+                    targetFolder = loaded.first()
+                }
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showAccountTransferDialog = false },
+            title = { Text("复制 / 移动到其他账号") },
+            text = {
+                if (otherAccounts.isEmpty()) {
+                    Text("尚未保存其他账号。请先在设置或登录页登录过至少两个账号。")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("目标账号：", style = MaterialTheme.typography.labelMedium)
+                        otherAccounts.forEach { acc ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedAccount = acc }
+                            ) {
+                                RadioButton(
+                                    selected = selectedAccount?.id == acc.id,
+                                    onClick = { selectedAccount = acc }
+                                )
+                                Text(acc.label, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        OutlinedTextField(
+                            value = targetFolder,
+                            onValueChange = { targetFolder = it },
+                            label = { Text("目标目录") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (targetFolders.isNotEmpty()) {
+                            Text(
+                                text = "可选：${targetFolders.take(4).joinToString("、")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = !isMoveMode, onClick = { isMoveMode = false })
+                            Text("复制", modifier = Modifier.clickable { isMoveMode = false })
+                            Spacer(modifier = Modifier.width(12.dp))
+                            RadioButton(selected = isMoveMode, onClick = { isMoveMode = true })
+                            Text("移动（删除源笔记）", modifier = Modifier.clickable { isMoveMode = true })
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (otherAccounts.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            val acc = selectedAccount ?: return@TextButton
+                            showAccountTransferDialog = false
+                            viewModel.transferActiveNoteToAccount(
+                                target = acc,
+                                targetCategory = targetFolder,
+                                move = isMoveMode
+                            )
+                        }
+                    ) { Text(if (isMoveMode) "移动" else "复制") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAccountTransferDialog = false }) { Text("取消") }
             }
         )
     }

@@ -329,7 +329,16 @@ jobs:
           mkdir -p dist dmg
           cp -R "$APP" dmg/WizNotePlus.app
           ln -sf /Applications dmg/Applications
-          hdiutil create -volname WizNotePlus -srcfolder dmg -ov -format UDZO "dist/WizNotePlus-${PACKAGE_VERSION}-macos-x86_64.dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname WizNotePlus -srcfolder dmg -ov -format UDZO "dist/WizNotePlus-${PACKAGE_VERSION}-macos-x86_64.dmg"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "hdiutil create failed (attempt $attempt), retrying in 5s..."
+            sleep 5
+          done
           ditto -c -k --keepParent "$APP" "dist/WizNotePlus-${PACKAGE_VERSION}-macos-x86_64.zip"
           ls -lh dist
 

@@ -27,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -173,6 +174,52 @@ fun SettingsScreen(
                         viewModel.sessionStore.biometricLockEnabled = it
                     }
                 )
+            }
+
+            HorizontalDivider()
+
+            val savedAccounts = remember(uiState.statusMessage) { viewModel.getSavedAccounts() }
+            Text(
+                text = "多账号管理（已保存 ${savedAccounts.size} 个）",
+                style = MaterialTheme.typography.titleSmall
+            )
+            if (savedAccounts.isEmpty()) {
+                Text(
+                    text = "登录新账号后会自动加入此列表，用于快捷切换和跨账号复制/移动笔记。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                savedAccounts.forEach { acc ->
+                    val isCurrent = acc.id == viewModel.sessionStore.currentAccountId
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = acc.label,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            if (isCurrent) {
+                                Text(
+                                    text = "当前账号",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        if (!isCurrent) {
+                            TextButton(onClick = { viewModel.switchToAccount(acc) }) {
+                                Text("切换")
+                            }
+                            TextButton(onClick = { viewModel.removeSavedAccount(acc.id) }) {
+                                Text("移除", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
             }
 
             HorizontalDivider()

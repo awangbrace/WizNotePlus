@@ -5,6 +5,31 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.awangbrace.wiznote.BuildConfig
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+
+data class SavedAccount(
+    val id: String,
+    val serverUrl: String,
+    val kbServerUrl: String = "",
+    val userId: String,
+    val password: String,
+    val displayName: String = "",
+    val token: String? = null,
+    val kbGuid: String = "",
+    val forcePrivateServerUrl: Boolean = true,
+    val trustSelfSigned: Boolean = true
+) {
+    val label: String
+        get() = buildString {
+            append(displayName.ifBlank { userId })
+            if (serverUrl.isNotBlank()) {
+                append(" (")
+                append(serverUrl.removePrefix("https://").removePrefix("http://"))
+                append(")")
+            }
+        }
+}
 
 class SessionStore(context: Context) {
 
@@ -120,7 +145,73 @@ class SessionStore(context: Context) {
         }.apply()
     }
 
+    val currentAccountId: String
+        get() = accountIdFor(serverUrl, userId)
+
+    private val gson = Gson()
+
+    fun getSavedAccounts(): List<SavedAccount> {
+        val raw = prefs.getString(KEY_SAVED_ACCOUNTS, null) ?: return emptyList()
+        return runCatching {
+            val type = object : TypeToken<List<SavedAccount>>() {}.type
+            gson.fromJson<List<SavedAccount>>(raw, type) ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+
+    fun getOtherSavedAccounts(): List<SavedAccount> {
+        val curId = currentAccountId
+        return getSavedAccounts().filter { it.id != curId }
+    }
+
+    fun saveOrUpdateCurrentAccount() {
+        if (userId.isBlank() || serverUrl.isBlank()) return
+        upsertSavedAccount(
+            SavedAccount(
+                id = currentAccountId,
+                serverUrl = serverUrl,
+                kbServerUrl = kbServerUrl,
+                userId = userId,
+                password = password,
+                displayName = displayName,
+                token = token,
+                kbGuid = kbGuid,
+                forcePrivateServerUrl = forcePrivateServerUrl,
+                trustSelfSigned = trustSelfSigned
+            )
+        )
+    }
+
+    fun upsertSavedAccount(account: SavedAccount) {
+        val updated = getSavedAccounts()
+            .filterNot { it.id == account.id }
+            .toMutableList()
+        updated.add(0, account)
+        prefs.edit().putString(KEY_SAVED_ACCOUNTS, gson.toJson(updated)).apply()
+    }
+
+    fun removeSavedAccount(accountId: String) {
+        val updated = getSavedAccounts().filterNot { it.id == accountId }
+        prefs.edit().putString(KEY_SAVED_ACCOUNTS, gson.toJson(updated)).apply()
+    }
+
+    fun activateSavedAccount(account: SavedAccount) {
+        prefs.edit().apply {
+            putString(KEY_SERVER_URL, account.serverUrl.trim().trimEnd('/'))
+            putString(KEY_KB_SERVER_URL, account.kbServerUrl.trim().trimEnd('/'))
+            putString(KEY_USER_ID, account.userId.trim())
+            putString(KEY_PASSWORD, account.password)
+            putString(KEY_DISPLAY_NAME, account.displayName)
+            putString(KEY_TOKEN, account.token)
+            putString(KEY_KB_GUID, account.kbGuid)
+            putBoolean(KEY_FORCE_PRIVATE_SERVER, account.forcePrivateServerUrl)
+            putBoolean(KEY_TRUST_SELF_SIGNED, account.trustSelfSigned)
+        }.apply()
+    }
+
     companion object {
+        fun accountIdFor(serverUrl: String, userId: String): String =
+            "${serverUrl.trim().trimEnd('/').lowercase()}|${userId.trim().lowercase()}"
+
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_KB_SERVER_URL = "kb_server_url"
         private const val KEY_FORCE_PRIVATE_SERVER = "force_private_server"
@@ -132,5 +223,6 @@ class SessionStore(context: Context) {
         private const val KEY_TOKEN = "token"
         private const val KEY_KB_GUID = "kb_guid"
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock"
+        private const val KEY_SAVED_ACCOUNTS = "saved_accounts_json"
     }
 }
