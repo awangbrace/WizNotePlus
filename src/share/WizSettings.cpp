@@ -422,7 +422,7 @@ bool WizUserSettings::isEnableGfmCompatMode() const
         return strGfmCompatMode.toInt() ? true : false;
     }
 
-    return false;
+    return true;
 }
 
 void WizUserSettings::setEnableGfmCompatMode(bool b)

@@ -1821,10 +1821,281 @@
 
     // document.open() (used by WizEditor.on/off for Markdown) drops window
     // listeners, so install this listener again after every document rewrite.
+
+    // -------------------------------------------------------------------------
+    // Dual-client Standard Markdown TOC Outline Drawer (Source & Split modes)
+    // All injected nodes carry data-wiz-split-ui="1" so beginSave/sanitizeSavedHtml
+    // always strips them before persisting to wizserver.
+    // -------------------------------------------------------------------------
+    var TOC_STYLE_ID = 'wiz-split-toc-style';
+    var TOC_TOGGLE_ID = 'wiz-split-toc-toggle';
+    var TOC_PANEL_ID = 'wiz-split-toc-panel';
+    var tocState = {
+        open: false,
+        timer: null,
+        boundDoc: null
+    };
+
+    function extractOutlineHeadings(source) {
+        var text = String(source || '').replace(/\r\n/g, '\n');
+        var lines = text.split('\n');
+        var bodyStart = 0;
+        if (lines.length > 0 && lines[0].trim() === '---') {
+            for (var fi = 1; fi < lines.length; fi++) {
+                var ft = lines[fi].trim();
+                if (ft === '---' || ft === '...') {
+                    bodyStart = fi + 1;
+                    break;
+                }
+            }
+        }
+        var headings = [];
+        var inCode = false;
+        var idx = 0;
+        for (var i = bodyStart; i < lines.length; i++) {
+            var trimmed = lines[i].replace(/\u00a0/g, ' ').trim();
+            if (/^```/.test(trimmed)) {
+                inCode = !inCode;
+                continue;
+            }
+            if (inCode) {
+                continue;
+            }
+            var m = /^(#{1,6})\s+(.*)$/.exec(trimmed);
+            if (m) {
+                headings.push({
+                    id: 'h-' + (idx++),
+                    level: m[1].length,
+                    text: m[2].trim(),
+                    lineIndex: i
+                });
+            }
+        }
+        return headings;
+    }
+
+    function ensureTocStyle() {
+        if (typeof document === 'undefined' || document.getElementById(TOC_STYLE_ID)) {
+            return;
+        }
+        var style = document.createElement('style');
+        style.id = TOC_STYLE_ID;
+        style.setAttribute('data-wiz-split-ui', '1');
+        style.setAttribute('wiz_style', 'unsave');
+        style.textContent = [
+            '#' + TOC_TOGGLE_ID + ' {',
+            '  position: fixed !important; right: 16px !important; bottom: 18px !important;',
+            '  z-index: 60 !important; padding: 6px 12px !important; border-radius: 18px !important;',
+            '  border: 1px solid rgba(128,128,128,.35) !important;',
+            '  background: rgba(30,41,59,.88) !important; color: #fff !important;',
+            '  font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;',
+            '  cursor: pointer !important; box-shadow: 0 2px 8px rgba(0,0,0,.22) !important;',
+            '  user-select: none !important;',
+            '}',
+            '#' + TOC_PANEL_ID + ' {',
+            '  position: fixed !important; right: 16px !important; bottom: 56px !important;',
+            '  width: 260px !important; max-height: 62vh !important; overflow-y: auto !important;',
+            '  z-index: 60 !important; padding: 10px 8px !important; border-radius: 10px !important;',
+            '  border: 1px solid rgba(128,128,128,.3) !important;',
+            '  background: var(--wiz-split-bg, #ffffff) !important; color: var(--wiz-split-color, #1f2328) !important;',
+            '  box-shadow: 0 6px 24px rgba(0,0,0,.18) !important;',
+            '  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;',
+            '  display: none;',
+            '}',
+            '#' + TOC_PANEL_ID + '.open { display: block !important; }',
+            '#' + TOC_PANEL_ID + ' .wiz-toc-title {',
+            '  font-weight: 700; font-size: 12px; opacity: .75; padding: 2px 8px 6px;',
+            '  border-bottom: 1px solid rgba(128,128,128,.2); margin-bottom: 6px;',
+            '}',
+            '#' + TOC_PANEL_ID + ' .wiz-toc-item {',
+            '  display: flex; align-items: center; justify-content: space-between; gap: 6px;',
+            '  padding: 4px 8px; border-radius: 6px; cursor: pointer;',
+            '}',
+            '#' + TOC_PANEL_ID + ' .wiz-toc-item:hover { background: rgba(59,130,246,.14); }',
+            '#' + TOC_PANEL_ID + ' .wiz-toc-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+            '#' + TOC_PANEL_ID + ' .wiz-toc-line { font-size: 11px; opacity: .55; flex-shrink: 0; }'
+        ].join('\n');
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function readEditorLinesForToc() {
+        var body = document.body;
+        if (!body) {
+            return { text: '', blocks: [] };
+        }
+        var blocks = [];
+        var lines = [];
+        for (var i = 0; i < body.childNodes.length; i++) {
+            var n = body.childNodes[i];
+            if (n.nodeType === 1 && n.getAttribute && n.getAttribute('data-wiz-split-ui')) {
+                continue;
+            }
+            if (n.id === ROOT_ID || n.id === TOC_PANEL_ID || n.id === TOC_TOGGLE_ID) {
+                continue;
+            }
+            var raw = (n.textContent || '').replace(/\r\n/g, '\n');
+            var parts = raw.split('\n');
+            for (var p = 0; p < parts.length; p++) {
+                lines.push(parts[p]);
+                blocks.push(n);
+            }
+        }
+        return { text: lines.join('\n'), blocks: blocks };
+    }
+
+    function jumpToOutlineHeading(heading, blocks) {
+        var targetNode = blocks && blocks[heading.lineIndex];
+        if (targetNode && targetNode.scrollIntoView) {
+            try {
+                targetNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            } catch (e) {
+                targetNode.scrollIntoView(true);
+            }
+            try {
+                var sel = window.getSelection && window.getSelection();
+                if (sel && document.createRange) {
+                    var range = document.createRange();
+                    range.selectNodeContents(targetNode);
+                    range.collapse(true);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }
+            } catch (e2) {}
+        }
+        if (state.active && state.preview && state.preview.querySelectorAll) {
+            var previewHeadings = state.preview.querySelectorAll('h1, h2, h3, h4, h5, h6');
+            var ordinal = parseInt(String(heading.id || '').replace('h-', ''), 10);
+            var ph = previewHeadings && previewHeadings[ordinal];
+            if (ph && ph.scrollIntoView) {
+                try {
+                    ph.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                } catch (e3) {
+                    ph.scrollIntoView(true);
+                }
+            }
+        }
+    }
+
+    function renderTocPanel() {
+        if (typeof document === 'undefined') {
+            return;
+        }
+        var panel = document.getElementById(TOC_PANEL_ID);
+        if (!panel || !tocState.open) {
+            return;
+        }
+        var snapshot = readEditorLinesForToc();
+        var headings = extractOutlineHeadings(snapshot.text);
+        panel.innerHTML = '';
+        var titleEl = document.createElement('div');
+        titleEl.className = 'wiz-toc-title';
+        titleEl.textContent = '目录大纲 (' + headings.length + ')';
+        panel.appendChild(titleEl);
+        if (!headings.length) {
+            var empty = document.createElement('div');
+            empty.style.cssText = 'padding: 6px 8px; opacity: .65; font-size: 12px;';
+            empty.textContent = '未检测到 Markdown 标题 (# / ##)';
+            panel.appendChild(empty);
+            return;
+        }
+        for (var i = 0; i < headings.length; i++) {
+            (function (h) {
+                var row = document.createElement('div');
+                row.className = 'wiz-toc-item';
+                row.style.paddingLeft = (8 + (h.level - 1) * 12) + 'px';
+                var label = document.createElement('span');
+                label.className = 'wiz-toc-text';
+                label.textContent = h.text;
+                var lineNo = document.createElement('span');
+                lineNo.className = 'wiz-toc-line';
+                lineNo.textContent = 'L' + (h.lineIndex + 1);
+                row.appendChild(label);
+                row.appendChild(lineNo);
+                row.addEventListener('mousedown', function (ev) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    jumpToOutlineHeading(h, snapshot.blocks);
+                });
+                panel.appendChild(row);
+            })(headings[i]);
+        }
+    }
+
+    function toggleTocPanel(forceOpen) {
+        tocState.open = typeof forceOpen === 'boolean' ? forceOpen : !tocState.open;
+        var panel = typeof document !== 'undefined' ? document.getElementById(TOC_PANEL_ID) : null;
+        if (panel) {
+            if (tocState.open) {
+                panel.classList.add('open');
+                renderTocPanel();
+            } else {
+                panel.classList.remove('open');
+            }
+        }
+    }
+
+    function scheduleTocRefresh() {
+        if (!tocState.open) {
+            return;
+        }
+        if (tocState.timer) {
+            clearTimeout(tocState.timer);
+        }
+        tocState.timer = setTimeout(function () {
+            tocState.timer = null;
+            renderTocPanel();
+        }, 250);
+    }
+
+    function ensureTocOutlineUi() {
+        if (typeof document === 'undefined' || !document.body) {
+            return;
+        }
+        if (!window.__wizMarkdownEditing && !document.body.classList.contains('wiz-editing')) {
+            return;
+        }
+        ensureTocStyle();
+        if (!document.getElementById(TOC_PANEL_ID)) {
+            var panel = document.createElement('div');
+            panel.id = TOC_PANEL_ID;
+            panel.setAttribute('data-wiz-split-ui', '1');
+            panel.setAttribute('wiz_style', 'unsave');
+            panel.setAttribute('contenteditable', 'false');
+            document.documentElement.appendChild(panel);
+        }
+        if (!document.getElementById(TOC_TOGGLE_ID)) {
+            var btn = document.createElement('button');
+            btn.id = TOC_TOGGLE_ID;
+            btn.type = 'button';
+            btn.setAttribute('data-wiz-split-ui', '1');
+            btn.setAttribute('wiz_style', 'unsave');
+            btn.setAttribute('contenteditable', 'false');
+            btn.title = '切换目录大纲 (Ctrl+Shift+O)';
+            btn.textContent = '目录';
+            btn.addEventListener('mousedown', function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                toggleTocPanel();
+            });
+            document.documentElement.appendChild(btn);
+        }
+        if (tocState.boundDoc !== document) {
+            tocState.boundDoc = document;
+            document.addEventListener('input', scheduleTocRefresh, true);
+            document.addEventListener('keydown', function (ev) {
+                if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && String(ev.key || '').toLowerCase() === 'o') {
+                    ev.preventDefault();
+                    toggleTocPanel();
+                }
+            }, true);
+        }
+    }
+
     function ensureEscapeHandler() {
         if (window && window.addEventListener)
             window.addEventListener('keydown', onEscapeKey, false);
         ensurePasteHandler();
+        ensureTocOutlineUi();
     }
 
     function isImageClipboard(data) {
@@ -2072,6 +2343,8 @@
         ensureEscapeHandler: ensureEscapeHandler,
         preserveMathJaxAround: preserveMathJaxAround,
         insertMarkdownImage: insertMarkdownImage,
+        extractOutlineHeadings: extractOutlineHeadings,
+        toggleTocPanel: toggleTocPanel,
         isActive: function () { return state.active; }
     };
 })();
