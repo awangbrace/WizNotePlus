@@ -4,8 +4,8 @@ forked from [WizTeam/WizQTClient](https://github.com/WizTeam/WizQTClient)
 
 README **中文** | [English](doc/README-en.md)
 
-> 本仓库包含私有服务器 TLS 修复、[`android/`](android/README.md) 原生 Android 客户端（v1.3.3）以及 Linux / Windows / macOS / Android 全平台 CI 打包，
-> 说明见 [RESEARCH.md](RESEARCH.md)。
+> 本仓库包含私有服务器 TLS 修复、[`android/`](android/README.md) 原生 Android 客户端以及 Linux / Windows / macOS / Android 全平台 CI 打包，
+> 统一版本真源见 [`VERSION`](VERSION) / [`CHANGELOG.md`](CHANGELOG.md)，说明见 [RESEARCH.md](RESEARCH.md)。
 
 **为知笔记 Plus** 是一款基于云服务的跨平台个人知识管理工具。
 
@@ -13,7 +13,7 @@ README **中文** | [English](doc/README-en.md)
 
 **为知笔记 Plus** 项目致力于提高 [为知笔记跨平台客户端](https://github.com/WizTeam/WizQTClient) 的可用性，以达到或者超越 Windows 平台特有客户端的水平。此项目致力于实现一个对开发者友好的插件系统，促进氛围良好的第三方开发者社区的建成。本项目在遵循 GPLv3 协议的情况下由第三方开发者发起并维护，欢迎任何有意愿参与项目贡献的开发者或用户联系 altair_wei@outlook.com 。
 
-[![release](https://img.shields.io/badge/release-v2.12.0-green.svg)](https://github.com/altairwei/WizNotePlus/releases) [![license](https://img.shields.io/badge/license-GPLv3-green.svg)](https://github.com/altairwei/WizNotePlus/blob/master/LICENSE) [![build](https://github.com/altairwei/WizNotePlus/actions/workflows/build.yml/badge.svg)](https://github.com/altairwei/WizNotePlus/actions/workflows/build.yml)
+[![release](https://img.shields.io/badge/release-v2.13.0-green.svg)](https://github.com/awangbrace/WizNotePlus/releases) [![license](https://img.shields.io/badge/license-GPLv3-green.svg)](https://github.com/awangbrace/WizNotePlus/blob/master/LICENSE) [![build](https://github.com/awangbrace/WizNotePlus/actions/workflows/build-multi-platform.yml/badge.svg)](https://github.com/awangbrace/WizNotePlus/actions/workflows/build-multi-platform.yml)
 
 ## 为知社区
 

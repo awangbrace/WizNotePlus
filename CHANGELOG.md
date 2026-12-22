@@ -1,0 +1,35 @@
+# Changelog
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
+仓库唯一版本真源为根目录 [`VERSION`](VERSION)，发布标签格式为 `v<MAJOR>.<MINOR>.<PATCH>`（预发布为 `v<MAJOR>.<MINOR>.<PATCH>-<label>.<N>`）。
+
+## [2.13.0] - 2026-12-22
+
+### Added
+- **全平台客户端统一仓库**：合入原生 Android 客户端至 `android/`，统一 Linux / Windows / macOS / Android 四平台 CI 打包与 Release。
+- **跨账号复制/移动（PC + Android）**：
+  - PC 端新增 `WizAccountTransfer` 与 `WizAccountTransferDialog`，支持在笔记列表与文件夹右键菜单中将笔记（含图片与附件）及整个目录树复制/移动到本地其他账号。
+  - Android 端新增 `SessionStore.SavedAccount` 与 `WizAccountTransferManager`，支持多账号加密保存、设置页快捷切换/移除，以及编辑器菜单内跨账号复制/移动笔记（含 `index_files/` 图片搬运）。
+- **PC 端保存前远端异步冲突探测**：保存 `.md` 笔记时在网络线程异步调用 `WizKMDatabaseServer::document_getInfo`，离网时自动回退本地 DB 时间戳检查；自动保存期间不弹模态框打断输入。
+- **标准 Markdown 规范落地（v1.0）**：
+  - 双端实现 `NoteSyncAdapter` 与 `WizServerSyncAdapter`（`src/sync/` 与 `android/.../data/sync/`）。
+  - 新增 `share/files/wizeditor/wizStandardMdCodec.js`，并在 `tools/gfm/test/standard-md-interop.test.mjs` 中覆盖 6 组 Golden Vectors Round-Trip、任务复选框单行切换、图片命名与 YAML Frontmatter 解析。
+  - 统一双端图片命名（`img_<yyyyMMdd_HHmmss>_<6位短哈希>.<ext>`）与冲突副本时间戳标题格式（`(冲突副本 YYYY-MM-DD HH:mm)`）。
+  - Android 上传图片支持长边超过 `2048px` 等比缩放并压缩为质量 `85%` 的 WebP。
+- **正式化版本管理**：新增根目录 `VERSION`、`CHANGELOG.md` 和 `script/bump-version.sh`，`CMakeLists.txt`、`android/app/build.gradle.kts` 与 CI 工作流统一从 `VERSION` 派生版本信息与 Android `versionCode`。
+
+### Fixed
+- 修复 Android CI 构建时 `WizViewModel.kt` 缺失 `WizHtmlMarkdownConverter` import 的问题。
+- 为 macOS CI 打包的 `hdiutil create` 增加重试机制，避免偶发 `Resource busy` 失败。
+- 移除重复的 `android/docs/STANDARD_MARKDOWN_SPEC.md`，统一以 `doc/STANDARD_MARKDOWN_SPEC.md` 为唯一真源。
+
+## [2.12.0-private.7] - 2026-12-22
+
+### Added
+- 首次将 `WizNoteAndroid-v1.3.3` 合并进 `WizNotePlus` 并发布包含 `.apk` 的四平台 GitHub Release。
+
+## [2.12.0-private.1 ~ 6]
+
+### Fixed / Added
+- 私有服务器 TLS CA 信任修复与 Linux / Windows / macOS 三平台 CI 自动打包及 Release。
+- GFM 标准 Markdown 默认模式、分屏目录大纲抽屉、Mermaid 与公式渲染支持。

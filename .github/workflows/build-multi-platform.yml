@@ -22,30 +22,56 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.version.outputs.value }}
+      android_version_code: ${{ steps.version.outputs.android_version_code }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Determine package version
+      - name: Determine and validate package version
         id: version
         shell: bash
         env:
           PACKAGE_VERSION_OVERRIDE: ${{ inputs.package_version }}
         run: |
-          base=$(sed -n 's/^[[:space:]]*project(WizNotePlus VERSION \([^)]*\)).*/\1/p' CMakeLists.txt | head -n 1)
-          if [ -z "$base" ]; then
-            echo "Unable to determine project version from CMakeLists.txt" >&2
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [ ! -f VERSION ]; then
+            echo "Missing VERSION file at repository root" >&2
             exit 1
           fi
+          base=$(tr -d '[:space:]' < VERSION)
+          if ! [[ "$base" =~ $SEMVER_RE ]]; then
+            echo "VERSION file contains invalid SemVer: '$base'" >&2
+            exit 1
+          fi
+
           if [ -n "$PACKAGE_VERSION_OVERRIDE" ]; then
             version="${PACKAGE_VERSION_OVERRIDE#v}"
+            if ! [[ "$version" =~ $SEMVER_RE ]]; then
+              echo "package_version override is not valid SemVer: '$version'" >&2
+              exit 1
+            fi
           elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             version="${GITHUB_REF_NAME#v}"
+            if ! [[ "$version" =~ $SEMVER_RE ]]; then
+              echo "Release tag must be valid SemVer (vX.Y.Z or vX.Y.Z-pre): '${GITHUB_REF_NAME}'" >&2
+              exit 1
+            fi
+            if [ "$version" != "$base" ]; then
+              echo "Tag version ('$version') does not match VERSION file ('$base'). Run ./script/bump-version.sh first." >&2
+              exit 1
+            fi
           else
             version="${base}-${GITHUB_SHA::7}"
           fi
+
+          numeric=$(printf '%s' "$version" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+          IFS='.' read -r major minor patch <<< "$numeric"
+          android_code=$((major * 10000 + minor * 100 + patch))
+
           echo "Package version: $version"
+          echo "Android versionCode: $android_code"
           echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "android_version_code=$android_code" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: prepare
@@ -375,10 +401,10 @@ jobs:
           gradle-version: '8.9'
 
       - name: Run unit tests
-        run: gradle testDebugUnitTest -PversionName="${PACKAGE_VERSION}" -PversionCode="${GITHUB_RUN_NUMBER:-10}"
+        run: gradle testDebugUnitTest -PversionName="${PACKAGE_VERSION}" -PversionCode="${{ needs.prepare.outputs.android_version_code }}"
 
       - name: Build Debug APK
-        run: gradle assembleDebug -PversionName="${PACKAGE_VERSION}" -PversionCode="${GITHUB_RUN_NUMBER:-10}"
+        run: gradle assembleDebug -PversionName="${PACKAGE_VERSION}" -PversionCode="${{ needs.prepare.outputs.android_version_code }}"
 
       - name: Build signed Release APK (if secrets configured)
         env:
@@ -390,7 +416,7 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/wiznote-release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-            gradle assembleRelease -PversionName="${PACKAGE_VERSION}" -PversionCode="${GITHUB_RUN_NUMBER:-10}"
+            gradle assembleRelease -PversionName="${PACKAGE_VERSION}" -PversionCode="${{ needs.prepare.outputs.android_version_code }}"
             mkdir -p ../dist
             cp app/build/outputs/apk/release/app-release.apk "../dist/WizNotePlus-${PACKAGE_VERSION}-android-release.apk"
             rm -f "$ANDROID_KEYSTORE_PATH"

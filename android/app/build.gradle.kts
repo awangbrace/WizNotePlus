@@ -5,6 +5,25 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val repoVersionFile = rootProject.projectDir.resolve("../VERSION")
+val repoVersionName = if (repoVersionFile.exists()) {
+    repoVersionFile.readText().trim().ifBlank { "2.13.0" }
+} else {
+    "2.13.0"
+}
+val resolvedVersionName = (project.findProperty("versionName") as String?)
+    ?.takeIf { it.isNotBlank() }
+    ?: repoVersionName
+val semverMatch = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(resolvedVersionName)
+val derivedVersionCode = if (semverMatch != null) {
+    val (major, minor, patch) = semverMatch.destructured
+    major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()
+} else {
+    21300
+}
+val resolvedVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
+    ?: derivedVersionCode
+
 android {
     namespace = "com.awangbrace.wiznote"
     compileSdk = 35
@@ -13,8 +32,8 @@ android {
         applicationId = "com.awangbrace.wiznote"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 10
-        versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.3.3"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"https://120.26.116.164:9005\"")

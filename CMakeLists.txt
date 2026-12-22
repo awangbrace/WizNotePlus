@@ -12,7 +12,13 @@
 
 cmake_minimum_required(VERSION 3.0)
 
-project(WizNotePlus VERSION 2.12.0)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" WIZ_FULL_VERSION)
+string(STRIP "${WIZ_FULL_VERSION}" WIZ_FULL_VERSION)
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" WIZ_NUMERIC_VERSION "${WIZ_FULL_VERSION}")
+if(NOT WIZ_NUMERIC_VERSION)
+    message(FATAL_ERROR "Invalid version in VERSION file: '${WIZ_FULL_VERSION}'")
+endif()
+project(WizNotePlus VERSION ${WIZ_NUMERIC_VERSION})
 
 #============================================================================
 # Options and Variables
