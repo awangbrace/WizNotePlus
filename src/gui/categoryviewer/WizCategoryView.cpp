@@ -1,4 +1,4 @@
-﻿#include "WizCategoryView.h"
+#include "WizCategoryView.h"
 
 #include <QHeaderView>
 #include <QAction>
@@ -32,6 +32,8 @@
 #include "widgets/WizExecutingActionDialog.h"
 #include "mac/WizMacHelper.h"
 #include "core/WizNoteManager.h"
+#include "core/WizAccountTransfer.h"
+#include "widgets/WizAccountTransferDialog.h"
 #include "WizMainWindow.h"
 #include "WizProgressDialog.h"
 #include "WizNoteStyle.h"
@@ -1482,6 +1484,37 @@ void WizCategoryView::initMenus()
     m_menuFolder->addAction(actionRenameItem);
     m_menuFolder->addAction(actionCopyItem);
     m_menuFolder->addAction(actionMoveItem);
+    m_menuFolder->addAction(tr("Copy / Move to Account..."), this, [this]() {
+        WizCategoryViewFolderItem* folderItem = dynamic_cast<WizCategoryViewFolderItem*>(currentItem());
+        if (!folderItem)
+            return;
+        const QString srcLocation = folderItem->location();
+        WizDatabase& srcDb = m_dbMgr.db(folderItem->kbGUID());
+        WizAccountTransferDialog dlg(srcLocation, m_dbMgr.db().getAccountFolderName(), window());
+        if (dlg.exec() != QDialog::Accepted)
+            return;
+
+        const QString targetAcc = dlg.targetAccountFolder();
+        const QString targetLoc = dlg.targetLocation();
+        const bool isMove = dlg.isMoveMode();
+        int count = 0;
+        QString err;
+        const bool ok = WizAccountTransfer::transferFolder(srcDb, srcLocation, targetAcc, targetLoc, isMove, &count, &err);
+        if (ok)
+        {
+            QMessageBox::information(this, tr("Transfer Complete"),
+                                     tr("Folder %1: %2 note(s) %3 to account %4.")
+                                     .arg(srcLocation)
+                                     .arg(count)
+                                     .arg(isMove ? tr("moved") : tr("copied"))
+                                     .arg(targetAcc));
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Transfer Finished with Errors"),
+                                 tr("%1 note(s) transferred.\nError: %2").arg(count).arg(err));
+        }
+    });
     m_menuFolder->addAction(actionAddToShortcuts);
     m_menuFolder->addSeparator();
     m_menuFolder->addAction(actionDeleteItem);

@@ -1,4 +1,4 @@
-﻿#include "WizDocumentListView.h"
+#include "WizDocumentListView.h"
 
 #include <QPixmapCache>
 #include <QApplication>
@@ -18,7 +18,10 @@
 #include "share/WizThreads.h"
 #include "sync/WizApiEntry.h"
 #include "sync/WizAvatarHost.h"
+#include <QMessageBox>
 #include "widgets/WizScrollBar.h"
+#include "core/WizAccountTransfer.h"
+#include "widgets/WizAccountTransferDialog.h"
 #include "WizLineInputDialog.h"
 #include "WizWebSettingsDialog.h"
 #include "WizPopupButton.h"
@@ -225,6 +228,52 @@ WizDocumentListView::WizDocumentListView(WizExplorerApp& app, QWidget *parent /*
                                                        this, SLOT(on_action_copyDocument()), QKeySequence("Ctrl+Shift+C"));
     QAction* actionMoveDoc = m_menuDocument->addAction(WIZACTION_LIST_MOVE_DOCUMENT,
                                                        this, SLOT(on_action_moveDocument()), QKeySequence("Ctrl+Shift+M"));
+    m_menuDocument->addAction(tr("Copy / Move to Account..."), this, [this]() {
+        CWizDocumentDataArray docs;
+        getSelectedDocuments(docs);
+        if (docs.empty())
+            return;
+        WizDatabase& srcDb = m_dbMgr.db(docs[0].strKbGUID);
+        const QString summary = docs.size() == 1
+                ? docs[0].strTitle
+                : tr("%1 selected notes").arg(docs.size());
+        WizAccountTransferDialog dlg(summary, m_dbMgr.db().getAccountFolderName(), this);
+        if (dlg.exec() != QDialog::Accepted)
+            return;
+
+        const QString targetAcc = dlg.targetAccountFolder();
+        const QString targetLoc = dlg.targetLocation();
+        const bool isMove = dlg.isMoveMode();
+        int okCount = 0;
+        QString firstError;
+        for (const WIZDOCUMENTDATA& doc : docs)
+        {
+            WizDatabase& docDb = m_dbMgr.db(doc.strKbGUID);
+            QString err;
+            if (WizAccountTransfer::transferDocument(docDb, doc, targetAcc, targetLoc, isMove, &err))
+            {
+                ++okCount;
+            }
+            else if (firstError.isEmpty())
+            {
+                firstError = err;
+            }
+        }
+        if (firstError.isEmpty())
+        {
+            QMessageBox::information(this, tr("Transfer Complete"),
+                                     tr("%1 note(s) %2 to account %3.")
+                                     .arg(okCount)
+                                     .arg(isMove ? tr("moved") : tr("copied"))
+                                     .arg(targetAcc));
+        }
+        else
+        {
+            QMessageBox::warning(this, tr("Transfer Finished with Errors"),
+                                 tr("%1 note(s) transferred.\nError: %2").arg(okCount).arg(firstError));
+        }
+        Q_UNUSED(srcDb);
+    });
     QAction *actionRenameDoc = m_menuDocument->addAction(WIZACTION_LIST_RENAME_DOCUMENT, 
                                                         this, SLOT(on_action_renameDocument()), QKeySequence("Ctrl+Shift+R"));
     //

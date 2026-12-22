@@ -111,6 +111,7 @@ set(wiznote_SOURCES
     share/WizAnalyzer.cpp
     share/WizTranslater.cpp
     widgets/WizAdvancedSearchDialog.cpp
+    widgets/WizAccountTransferDialog.cpp
     share/WizUdpClient.cpp
     share/WizMessageBox.cpp
     share/WizFileMonitor.cpp
@@ -229,6 +230,7 @@ set(wiznote_SOURCES
     core/WizAccountManager.cpp
     core/WizCommentManager.cpp
     core/WizNoteManager.cpp
+    core/WizAccountTransfer.cpp
     share/WizThreads.cpp
     WizPositionDelegate.cpp
     main.cpp
@@ -432,6 +434,7 @@ set(wiznote_HEADERS
     share/WizAnalyzer.h
     share/WizTranslater.h
     widgets/WizAdvancedSearchDialog.h
+    widgets/WizAccountTransferDialog.h
     share/WizUdpClient.h
     share/WizMessageBox.h
     WizOEMSettings.h
@@ -452,6 +455,7 @@ set(wiznote_HEADERS
     core/WizAccountManager.h
     core/WizCommentManager.h
     core/WizNoteManager.h
+    core/WizAccountTransfer.h
     share/WizThreads.h
     share/WizThreads_p.h
     WizInitBizCertDialog.h
