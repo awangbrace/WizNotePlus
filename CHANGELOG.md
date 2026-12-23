@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
 仓库唯一版本真源为根目录 [`VERSION`](VERSION)，发布标签格式为 `v<MAJOR>.<MINOR>.<PATCH>`（预发布为 `v<MAJOR>.<MINOR>.<PATCH>-<label>.<N>`）。
 
+## [2.13.1] - 2026-12-23
+
+### Fixed
+- 修复 Android 端剪藏及跨账号传输的笔记在 PC 端看不到图片的问题：在 `saveNote`、`flushPendingUploads` 与 `WizAccountTransferManager` 调用 `PUT /ks/note/save` 时正确提取并上报 `index_files/` 裸文件名列表（`SaveNoteRequest.resources`），确保 `wizserver` 将图片打包进 PC 端下载的 `.ziw` 文件中。
+- 新增 `AccountTransferTest.extractsBareIndexFilesResourceNames` 单元测试覆盖资源名提取逻辑。
+
 ## [2.13.0] - 2026-12-22
 
 ### Added
