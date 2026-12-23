@@ -4,6 +4,8 @@
 #include <QList>
 #include <QMimeData>
 #include <QUrl>
+#include <QUrlQuery>
+#include <QRegularExpression>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -1379,6 +1381,46 @@ void WizDocumentWebView::onEditorLinkClicked(QUrl url, QWebEnginePage::Navigatio
     }
     else
     {
+        const QString scheme = url.scheme().toLower();
+        if (scheme == QLatin1String("http") || scheme == QLatin1String("https"))
+        {
+            static const QRegularExpression wappFolderRe(
+                        QStringLiteral("^/wapp/folder/([^/?#]+)/?$"),
+                        QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpressionMatch match = wappFolderRe.match(url.path());
+            if (match.hasMatch())
+            {
+                const QUrlQuery query(url);
+                QString docGuid = query.queryItemValue(QStringLiteral("docGuid"));
+                if (docGuid.isEmpty())
+                    docGuid = query.queryItemValue(QStringLiteral("docguid"));
+                if (!docGuid.isEmpty())
+                {
+                    const QString kbGuid = match.captured(1);
+                    WizDatabase& targetDb = m_dbMgr.db(kbGuid);
+                    WIZDOCUMENTDATA localDoc;
+                    if (targetDb.documentFromGuid(docGuid, localDoc))
+                    {
+                        const QString wizUrl = QStringLiteral("wiz://open_document?guid=%1&kbguid=%2")
+                                .arg(docGuid, kbGuid);
+                        qDebug() << "Open Wiz web link internally:" << wizUrl;
+                        viewDocumentByUrl(wizUrl);
+                        return;
+                    }
+                    // Fallback: check private DB in case the link references the default personal KB
+                    WIZDOCUMENTDATA privateDoc;
+                    if (m_dbMgr.db().documentFromGuid(docGuid, privateDoc))
+                    {
+                        const QString wizUrl = QStringLiteral("wiz://open_document?guid=%1&kbguid=%2")
+                                .arg(docGuid, m_dbMgr.db().kbGUID());
+                        qDebug() << "Open Wiz web link in private DB:" << wizUrl;
+                        viewDocumentByUrl(wizUrl);
+                        return;
+                    }
+                }
+            }
+        }
+
         QString strUrl = url.toString();
         if (strUrl.left(12) == "http://file/")
         {
