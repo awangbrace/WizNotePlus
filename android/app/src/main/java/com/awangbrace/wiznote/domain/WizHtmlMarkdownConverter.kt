@@ -100,7 +100,7 @@ object WizHtmlMarkdownConverter {
                     }
                 }
                 "wiz" -> {
-                    val hostOrPath = (uri.host.orEmpty() + uri.path.orEmpty()).lowercase(Locale.US)
+                    val hostOrPath = (uri.rawAuthority.orEmpty() + uri.path.orEmpty()).lowercase(Locale.US)
                     if (hostOrPath.contains("open_document")) {
                         params["guid"]?.takeIf { it.isNotBlank() }
                     } else {

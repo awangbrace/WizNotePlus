@@ -3,6 +3,19 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
 仓库唯一版本真源为根目录 [`VERSION`](VERSION)，发布标签格式为 `v<MAJOR>.<MINOR>.<PATCH>`（预发布为 `v<MAJOR>.<MINOR>.<PATCH>-<label>.<N>`）。
 
+## [2.13.2] - 2026-12-23
+
+### Added / Changed
+- Android CI 统一切换为打包 **Release APK**（`WizNotePlus-<version>-android-release.apk`，未配置签名 Secrets 时自动回退 debug keystore 以保证可直接安装）。
+- Android 首页长按目录新增「复制 / 移动到其他账号...」跨账号目录传输 UI。
+- PC 端跨账号多选笔记支持批量一次打开目标库传输（`WizAccountTransfer::transferDocuments`）。
+
+### Fixed
+- 修复 PC 端阅读态、分屏预览及 Ctrl+点击 / 新标签页点击 `https://.../wapp/folder/<kbGuid>?...&docGuid=...` 笔记链接无法在客户端内打开的问题（补齐 `isOpened(kbGuid)` 校验与 `stopCurrentNavigation()` 防止死锁和页面覆盖）。
+- 修复 Android 端阅读 WebView 点击 `/wapp/folder/` 与 `wiz://open_document` 笔记链接无法在 App 内跳转的问题（含 `java.net.URI` 对下划线 host 的 `rawAuthority` 解析修复），普通外链改由系统浏览器打开。
+- 规范化 Android 端 `createNote`/`saveNote`/`moveNote`/`flushPendingUploads` 的目录路径并改进 PC 端 `doLocationSanityCheck`，避免缺少首尾 `/` 的剪藏目录在 PC 左侧树丢失。
+- 修复 `GetParamFromWizKMURL` 子串误匹配 `kbguid=` 与 `guid=` 的隐患。
+
 ## [2.13.1] - 2026-12-23
 
 ### Fixed
