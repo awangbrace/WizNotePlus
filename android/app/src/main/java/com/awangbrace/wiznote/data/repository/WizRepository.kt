@@ -204,6 +204,9 @@ class WizRepository(
                         )
                     )
                 } else {
+                    val resourceNames = extractResourceNames(
+                        if (item.isMarkdown) (item.markdownContent ?: html) else html
+                    )
                     val saved = withAutoReauthNullable {
                         httpFactory.getApiService().saveNote(
                             url = "$kbBase/ks/note/save/$kbGuid/${item.docGuid}",
@@ -212,7 +215,8 @@ class WizRepository(
                                 docGuid = item.docGuid,
                                 title = item.title,
                                 category = item.category,
-                                html = html
+                                html = html,
+                                resources = resourceNames
                             )
                         )
                     }
@@ -572,6 +576,7 @@ class WizRepository(
                 }
             }
 
+            val resourceNames = extractResourceNames(content)
             val saved = withAutoReauthNullable {
                 httpFactory.getApiService().saveNote(
                     url = "$kbBase/ks/note/save/$kbGuid/$docGuid",
@@ -580,7 +585,8 @@ class WizRepository(
                         docGuid = docGuid,
                         title = title,
                         category = category,
-                        html = html
+                        html = html,
+                        resources = resourceNames
                     )
                 )
             }
@@ -933,5 +939,22 @@ class WizRepository(
         ensureSuccess(response.returnCode, response.externCode, response.returnMessage)
         return response.result
             ?: throw WizApiException(response.returnCode, response.externCode, "Empty server response")
+    }
+
+    companion object {
+        private val RESOURCE_REF_REGEX = Regex("""index_files/([^\s)"'<>\\]+)""")
+
+        /**
+         * Extracts distinct bare resource filenames referenced via `index_files/<name>`
+         * so `PUT /ks/note/save` reports them to `wizserver` and they are included in
+         * the `.ziw` package downloaded by desktop clients.
+         */
+        fun extractResourceNames(content: String): List<String> {
+            return RESOURCE_REF_REGEX.findAll(content)
+                .map { it.groupValues[1].trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .toList()
+        }
     }
 }

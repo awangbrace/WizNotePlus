@@ -2,6 +2,7 @@ package com.awangbrace.wiznote.data.repository
 
 import com.awangbrace.wiznote.data.api.CreateNoteRequest
 import com.awangbrace.wiznote.data.api.LoginRequest
+import com.awangbrace.wiznote.data.api.SaveNoteRequest
 import com.awangbrace.wiznote.data.api.WizApiException
 import com.awangbrace.wiznote.data.api.WizApiService
 import com.awangbrace.wiznote.data.api.WizTlsHelper
@@ -193,6 +194,8 @@ object WizAccountTransferManager {
         // Best-effort copy of embedded index_files/ images.
         val sourceBase = sourceRepo.noteViewBaseUrl(fullNote.docGuid).trimEnd('/')
         val resourceNames = RESOURCE_REGEX.findAll(rawContent).map { it.groupValues[1] }.distinct().toList()
+        val uploadedNames = mutableListOf<String>()
+        var updatedContent = rawContent
         for (resName in resourceNames) {
             val bytes = sourceRepo.fetchImageBytes("$sourceBase/index_files/$resName") ?: continue
             val mime = guessMimeType(resName)
@@ -203,14 +206,40 @@ object WizAccountTransferManager {
                 resName,
                 bytes.toRequestBody(mime.toMediaTypeOrNull())
             )
-            runCatching {
+            val uploadResp = runCatching {
                 session.api.uploadResource(
                     url = "${session.kbBase}/ks/resource/upload/${session.kbGuid}/$newDocGuid",
                     kbGuid = kbPart,
                     docGuid = docPart,
                     data = filePart
                 )
+            }.getOrNull()
+            val savedName = uploadResp?.result?.name?.ifBlank { null } ?: resName
+            if (uploadResp?.isSuccess == true) {
+                uploadedNames.add(savedName)
+                if (savedName != resName) {
+                    updatedContent = updatedContent.replace("index_files/$resName", "index_files/$savedName")
+                }
             }
+        }
+
+        if (uploadedNames.isNotEmpty()) {
+            val finalHtml = if (fullNote.isMarkdown) {
+                WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(fullNote.title, updatedContent)
+            } else {
+                updatedContent
+            }
+            session.api.saveNote(
+                url = "${session.kbBase}/ks/note/save/${session.kbGuid}/$newDocGuid",
+                request = SaveNoteRequest(
+                    kbGuid = session.kbGuid,
+                    docGuid = newDocGuid,
+                    title = fullNote.title,
+                    category = normalizedDest,
+                    html = finalHtml,
+                    resources = uploadedNames.distinct()
+                )
+            )
         }
 
         if (move) {
