@@ -403,10 +403,7 @@ jobs:
       - name: Run unit tests
         run: gradle testDebugUnitTest -PversionName="${PACKAGE_VERSION}" -PversionCode="${{ needs.prepare.outputs.android_version_code }}"
 
-      - name: Build Debug APK
-        run: gradle assembleDebug -PversionName="${PACKAGE_VERSION}" -PversionCode="${{ needs.prepare.outputs.android_version_code }}"
-
-      - name: Build signed Release APK (if secrets configured)
+      - name: Build Release APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -416,25 +413,24 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/wiznote-release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-            gradle assembleRelease -PversionName="${PACKAGE_VERSION}" -PversionCode="${{ needs.prepare.outputs.android_version_code }}"
-            mkdir -p ../dist
-            cp app/build/outputs/apk/release/app-release.apk "../dist/WizNotePlus-${PACKAGE_VERSION}-android-release.apk"
-            rm -f "$ANDROID_KEYSTORE_PATH"
+            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+            echo "Building Release APK with configured release keystore."
           else
-            echo "Android release signing secrets not configured; skipping signed release APK."
+            echo "::warning::ANDROID_KEYSTORE_* secrets not configured; signing Release APK with debug keystore fallback."
           fi
+          gradle assembleRelease -PversionName="${PACKAGE_VERSION}" -PversionCode="${{ needs.prepare.outputs.android_version_code }}"
 
-      - name: Stage Android APK
+      - name: Stage Android Release APK
         run: |
           mkdir -p ../dist
-          cp app/build/outputs/apk/debug/app-debug.apk "../dist/WizNotePlus-${PACKAGE_VERSION}-android-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk "../dist/WizNotePlus-${PACKAGE_VERSION}-android-release.apk"
           ls -lh ../dist
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WizNotePlus-${{ needs.prepare.outputs.version }}-android-debug
-          path: dist/WizNotePlus-${{ needs.prepare.outputs.version }}-android-*.apk
+          name: WizNotePlus-${{ needs.prepare.outputs.version }}-android-release
+          path: dist/WizNotePlus-${{ needs.prepare.outputs.version }}-android-release.apk
           if-no-files-found: error
 
   release:

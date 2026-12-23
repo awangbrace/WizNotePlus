@@ -42,7 +42,7 @@ TLS 握手失败，客户端随后静默回退到官方 `https://as.wiz.cn`，�
 - Linux：`WizNotePlus-<version>-linux-x86_64`（AppImage）
 - Windows：`WizNotePlus-<version>-windows-x64`（zip，`bin/` + `share/`）
 - macOS：`WizNotePlus-<version>-macos-x86_64`（dmg + zip）
-- Android：`WizNotePlus-<version>-android-debug`（Debug APK，源码位于 `android/`）
+- Android：`WizNotePlus-<version>-android-release`（Release APK，源码位于 `android/`；未配置 `ANDROID_KEYSTORE_*` Secrets 时自动回退为 debug keystore 签名以保证可直接安装）
 
 ### Linux AppImage
 

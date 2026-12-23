@@ -27,7 +27,7 @@
 3. APK 输出路径：`app/build/outputs/apk/debug/app-debug.apk`。
 
 ### 方式二：GitHub Actions 自动打包
-本目录已合并至 `WizNotePlus` 仓库的 [`android/`](../README.md)，由根目录的 `.github/workflows/build-multi-platform.yml`（`android` job）自动运行单元测试并构建 Debug APK，产物以 `WizNotePlus-<version>-android-debug.apk` 上传至 Artifacts（打 `v*` 标签时同时发布到 GitHub Release）。
+本目录已合并至 `WizNotePlus` 仓库的 [`android/`](../README.md)，由根目录的 `.github/workflows/build-multi-platform.yml`（`android` job）自动运行单元测试并构建 **Release APK**，产物以 `WizNotePlus-<version>-android-release.apk` 上传至 Artifacts（打 `v*` 标签时同时发布到 GitHub Release）。若需使用专属正式签名，可在仓库 Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；未配置时自动回退使用 debug keystore 签名以确保 APK 可直接安装。
 
 ## 通用规范
 - 双端通用标准 Markdown 规范见根目录 [`doc/STANDARD_MARKDOWN_SPEC.md`](../doc/STANDARD_MARKDOWN_SPEC.md)（单一真源）。
