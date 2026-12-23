@@ -56,6 +56,7 @@ public:
     Q_INVOKABLE void afterCopied();
     Q_INVOKABLE void onMarkerUndoStatusChanged(QString data);
     Q_INVOKABLE void onMarkerInitiated(QString data);
+    Q_INVOKABLE void openLink(const QString& strUrl);
 
 signals:
     void isPersonalDocumentChanged();

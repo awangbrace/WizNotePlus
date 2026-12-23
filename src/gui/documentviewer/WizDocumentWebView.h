@@ -176,6 +176,7 @@ private:
     void insertMarkdownImage(const QString& strRelativePath);
 
     bool isInternalUrl(const QUrl& url);
+    bool tryOpenWappNoteUrl(const QUrl& url);
     void viewDocumentByUrl(const QString& strUrl);
     void viewAttachmentByUrl(const QString& strKbGUID, const QString& strUrl);
 
@@ -234,6 +235,7 @@ private:
 public:
     void onNoteLoadFinished(); // editor callback
     void discardChanges();
+    void openLinkFromEditor(const QString& strUrl);
 
 public Q_SLOTS:
     void onActionTriggered(QWebEnginePage::WebAction act);

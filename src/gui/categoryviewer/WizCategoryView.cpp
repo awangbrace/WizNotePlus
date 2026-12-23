@@ -4452,7 +4452,21 @@ void WizCategoryView::doLocationSanityCheck(CWizStdStringArray& arrayLocation)
 {
     int nCount = arrayLocation.size();
     for (intptr_t i = nCount - 1; i >= 0; i--) {
-        QString strLocation = arrayLocation.at(i);
+        QString strLocation = arrayLocation.at(i).trimmed();
+        if (strLocation.isEmpty()) {
+            arrayLocation.erase(arrayLocation.begin() + i);
+            continue;
+        }
+        if (!strLocation.startsWith(QLatin1Char('/')) || !strLocation.endsWith(QLatin1Char('/'))) {
+            if (!strLocation.startsWith(QLatin1Char('/')))
+                strLocation.prepend(QLatin1Char('/'));
+            if (!strLocation.endsWith(QLatin1Char('/')))
+                strLocation.append(QLatin1Char('/'));
+            while (strLocation.contains(QStringLiteral("//")))
+                strLocation.replace(QStringLiteral("//"), QStringLiteral("/"));
+            qDebug() << "[doLocationSanityCheck]Normalized folder location:" << arrayLocation.at(i) << "->" << strLocation;
+            arrayLocation[i] = strLocation;
+        }
 
         // sub folders must have parent
         bool bHasParent = false;
@@ -4473,13 +4487,7 @@ void WizCategoryView::doLocationSanityCheck(CWizStdStringArray& arrayLocation)
             }
         }
 
-        if (strLocation.left(1) != "/" && strLocation.right(1) != "/") {
-            qDebug() << "[doLocationSanityCheck]Find folder name have not respect location naming spec: " << strLocation;
-
-            // remove from array
-            arrayLocation.erase(arrayLocation.begin() + i);
-
-        } else if (!bHasParent) {
+        if (!bHasParent) {
             qDebug() << "[doLocationSanityCheck]Find folder not have parent: " << strLocation;
 
             // add all of it's parents

@@ -134,3 +134,8 @@ void ApiWizHtmlEditorApp::onMarkerInitiated(QString data)
 {
     m_documentWebView->onMarkerInitiated(data);
 }
+
+void ApiWizHtmlEditorApp::openLink(const QString& strUrl)
+{
+    m_documentWebView->openLinkFromEditor(strUrl);
+}

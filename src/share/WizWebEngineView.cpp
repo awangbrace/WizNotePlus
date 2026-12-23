@@ -1,4 +1,4 @@
-﻿#include "WizWebEngineView.h"
+#include "WizWebEngineView.h"
 
 #include <QWebEngineView>
 #include <QWebSocketServer>
@@ -34,6 +34,8 @@
 #include "gui/documentviewer/WizDocumentView.h"
 #include "share/WizSettings.h"
 #include "share/WizMisc.h"
+#include "database/WizDatabaseManager.h"
+#include "database/WizDatabase.h"
 #include "widgets/DownloadManagerWidget.h"
 
 
@@ -830,6 +832,43 @@ bool WizNavigationForwarderPage::acceptNavigationRequest(const QUrl &url, QWebEn
             qDebug() << QString("%1 is a wiz internal url , but we can not identify it");
         }
     } else {
+        QString kbGuid;
+        QString docGuid;
+        if (WizTryParseWappNoteUrl(strUrl, kbGuid, docGuid)) {
+            if (WizDatabaseManager* dbMgr = WizDatabaseManager::instance()) {
+                auto openIfFound = [mainWindow, &docGuid](WizDatabase& db) -> bool {
+                    WIZDOCUMENTDATA localDoc;
+                    if (db.documentFromGuid(docGuid, localDoc)) {
+                        const QString wizUrl = QStringLiteral("wiz://open_document?guid=%1&kbguid=%2")
+                                .arg(docGuid, db.kbGUID());
+                        mainWindow->viewDocumentByWizKMURL(wizUrl);
+                        return true;
+                    }
+                    return false;
+                };
+
+                bool opened = false;
+                if (!kbGuid.isEmpty() && dbMgr->isOpened(kbGuid)) {
+                    opened = openIfFound(dbMgr->db(kbGuid));
+                }
+                if (!opened) {
+                    opened = openIfFound(dbMgr->db());
+                }
+                if (!opened) {
+                    for (int i = 0; i < dbMgr->count(); ++i) {
+                        if (openIfFound(dbMgr->at(i))) {
+                            opened = true;
+                            break;
+                        }
+                    }
+                }
+                if (opened) {
+                    parent()->deleteLater();
+                    return false;
+                }
+            }
+        }
+
         // http or file url
         bool openInDesktop = mainWindow->userSettings().isEnableOpenLinkWithDesktopBrowser();
         switch (m_windowType) {

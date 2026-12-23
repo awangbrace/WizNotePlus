@@ -49,6 +49,18 @@ namespace WizAccountTransfer
                           QString* outError = nullptr);
 
     /**
+     * Copies or moves a batch of notes from `srcDb` into `targetAccountFolder` at `targetLocation`,
+     * opening and closing the target SQLite database only once.
+     */
+    bool transferDocuments(WizDatabase& srcDb,
+                           const QVector<WIZDOCUMENTDATA>& docs,
+                           const QString& targetAccountFolder,
+                           const QString& targetLocation,
+                           bool removeSource,
+                           int* outTransferredCount = nullptr,
+                           QString* outError = nullptr);
+
+    /**
      * Copies or moves an entire folder tree (preserving relative subfolder structure)
      * from `srcDb` at `srcLocation` into `targetAccountFolder` under `targetParentLocation`.
      */

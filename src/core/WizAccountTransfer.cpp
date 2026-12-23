@@ -170,6 +170,26 @@ namespace WizAccountTransfer
                           bool removeSource,
                           QString* outError)
     {
+        QVector<WIZDOCUMENTDATA> docs;
+        docs.append(doc);
+        int count = 0;
+        return transferDocuments(srcDb, docs, targetAccountFolder, targetLocation, removeSource, &count, outError)
+                && count == 1;
+    }
+
+    bool transferDocuments(WizDatabase& srcDb,
+                           const QVector<WIZDOCUMENTDATA>& docs,
+                           const QString& targetAccountFolder,
+                           const QString& targetLocation,
+                           bool removeSource,
+                           int* outTransferredCount,
+                           QString* outError)
+    {
+        if (outTransferredCount)
+            *outTransferredCount = 0;
+        if (docs.isEmpty())
+            return true;
+
         WizDatabase targetDb;
         if (!targetDb.open(targetAccountFolder))
         {
@@ -178,15 +198,40 @@ namespace WizAccountTransfer
             return false;
         }
 
-        const bool ok = copySingleDocumentIntoOpenDb(srcDb, targetDb, doc, targetLocation, outError);
+        int count = 0;
+        bool allOk = true;
+        QVector<WIZDOCUMENTDATA> transferredDocs;
+        transferredDocs.reserve(docs.size());
+        for (const WIZDOCUMENTDATA& doc : docs)
+        {
+            QString docErr;
+            if (copySingleDocumentIntoOpenDb(srcDb, targetDb, doc, targetLocation, &docErr))
+            {
+                ++count;
+                if (removeSource)
+                    transferredDocs.append(doc);
+            }
+            else
+            {
+                allOk = false;
+                if (outError && outError->isEmpty())
+                    *outError = docErr;
+            }
+        }
         targetDb.close();
 
-        if (ok && removeSource)
+        if (removeSource)
         {
-            WizDocument wizDoc(srcDb, doc);
-            wizDoc.Delete();
+            for (const WIZDOCUMENTDATA& doc : transferredDocs)
+            {
+                WizDocument wizDoc(srcDb, doc);
+                wizDoc.Delete();
+            }
         }
-        return ok;
+
+        if (outTransferredCount)
+            *outTransferredCount = count;
+        return allOk;
     }
 
     bool transferFolder(WizDatabase& srcDb,

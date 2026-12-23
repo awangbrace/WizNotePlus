@@ -3,6 +3,7 @@ package com.awangbrace.wiznote
 import com.awangbrace.wiznote.domain.WizHtmlMarkdownConverter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -150,5 +151,22 @@ class WizHtmlMarkdownConverterTest {
             "Expected timestamped conflict copy title but got: $htmlCopy",
             Regex("""^普通笔记 \(冲突副本 \d{4}-\d{2}-\d{2} \d{2}:\d{2}\)$""").matches(htmlCopy)
         )
+    }
+
+    @Test
+    fun extractsInternalDocGuidFromWappAndWizUrls() {
+        val wappUrl = "https://120.26.116.164:9005/wapp/folder/491afcc0-6cf8-11f0-97cb-63d18a6b8e13?c=%2F%E5%AD%A6%E4%B9%A0%E8%B5%84%E6%96%99%2Farc%20npx%2F&docGuid=85262f30-e090-11f0-8d50-0d84e4963b5a"
+        assertEquals(
+            "85262f30-e090-11f0-8d50-0d84e4963b5a",
+            WizHtmlMarkdownConverter.extractInternalDocGuidFromUrl(wappUrl)
+        )
+
+        val wizUrl = "wiz://open_document?kbguid=491afcc0-6cf8-11f0-97cb-63d18a6b8e13&guid=85262f30-e090-11f0-8d50-0d84e4963b5a"
+        assertEquals(
+            "85262f30-e090-11f0-8d50-0d84e4963b5a",
+            WizHtmlMarkdownConverter.extractInternalDocGuidFromUrl(wizUrl)
+        )
+
+        assertNull(WizHtmlMarkdownConverter.extractInternalDocGuidFromUrl("https://example.com/page"))
     }
 }

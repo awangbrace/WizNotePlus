@@ -1440,6 +1440,14 @@
                 } else {
                     // Do not navigate the note page away from the split editor.
                     event.preventDefault();
+                    if (window.WizQtEditor && typeof window.WizQtEditor.openLink === 'function') {
+                        try {
+                            var r = window.WizQtEditor.openLink(el.href || href);
+                            if (r && typeof r.catch === 'function') {
+                                r.catch(function () {});
+                            }
+                        } catch (e) {}
+                    }
                 }
                 return;
             }

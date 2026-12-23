@@ -1,4 +1,4 @@
-﻿#ifndef WIZMISC_H
+#ifndef WIZMISC_H
 #define WIZMISC_H
 
 #include <stdint.h>
@@ -242,6 +242,7 @@ bool IsHttpURL(const QString &strURL);
 bool WizIsKMURLOpenDocument(const QString& strURL);
 WizKMUrlType GetWizUrlType(const QString& strURL);
 QString GetParamFromWizKMURL(const QString& strURL, const QString& strParamName);
+bool WizTryParseWappNoteUrl(const QString& strUrl, QString& outKbGuid, QString& outDocGuid);
 
 
 struct WizLocalUser {

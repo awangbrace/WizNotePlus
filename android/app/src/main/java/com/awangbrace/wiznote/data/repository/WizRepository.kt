@@ -171,6 +171,7 @@ class WizRepository(
         var uploaded = 0
 
         for (item in pending) {
+            val normalizedCategory = WizAccountTransferManager.normalizeCategory(item.category)
             val html = item.htmlContent ?: if (item.isMarkdown) {
                 WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(item.title, item.markdownContent.orEmpty())
             } else {
@@ -184,7 +185,7 @@ class WizRepository(
                             request = CreateNoteRequest(
                                 kbGuid = kbGuid,
                                 title = item.title,
-                                category = item.category,
+                                category = normalizedCategory,
                                 html = html
                             )
                         )
@@ -196,6 +197,7 @@ class WizRepository(
                     dao.upsertNote(
                         item.copy(
                             docGuid = created.docGuid,
+                            category = created.category.ifBlank { normalizedCategory },
                             modified = remoteMod,
                             serverDataModified = remoteMod,
                             hasPendingUpload = false,
@@ -214,7 +216,7 @@ class WizRepository(
                                 kbGuid = kbGuid,
                                 docGuid = item.docGuid,
                                 title = item.title,
-                                category = item.category,
+                                category = normalizedCategory,
                                 html = html,
                                 resources = resourceNames
                             )
@@ -458,6 +460,7 @@ class WizRepository(
     ): SaveOutcome = withContext(Dispatchers.IO) {
         val kbBase = sessionStore.effectiveKbBaseUrl
         val kbGuid = sessionStore.kbGuid
+        val normalizedCategory = WizAccountTransferManager.normalizeCategory(category)
         val finalTitle = if (asMarkdown && !WizHtmlMarkdownConverter.isMarkdownTitle(title)) {
             "${title.trim()}.md"
         } else {
@@ -477,7 +480,7 @@ class WizRepository(
                     request = CreateNoteRequest(
                         kbGuid = kbGuid,
                         title = finalTitle,
-                        category = category,
+                        category = normalizedCategory,
                         html = html
                     )
                 )
@@ -489,7 +492,7 @@ class WizRepository(
             val entity = NoteEntity(
                 docGuid = created.docGuid,
                 title = created.title.ifBlank { finalTitle },
-                category = created.category.ifBlank { category },
+                category = created.category.ifBlank { normalizedCategory },
                 abstractText = bodyText.take(160),
                 htmlContent = html,
                 markdownContent = if (asMarkdown) bodyText else null,
@@ -509,7 +512,7 @@ class WizRepository(
             val entity = NoteEntity(
                 docGuid = localId,
                 title = finalTitle,
-                category = category,
+                category = normalizedCategory,
                 abstractText = bodyText.take(160),
                 htmlContent = html,
                 markdownContent = if (asMarkdown) bodyText else null,
@@ -539,6 +542,7 @@ class WizRepository(
     ): SaveOutcome = withContext(Dispatchers.IO) {
         val kbBase = sessionStore.effectiveKbBaseUrl
         val kbGuid = sessionStore.kbGuid
+        val normalizedCategory = WizAccountTransferManager.normalizeCategory(category)
         val existing = dao.getNoteById(docGuid)
         val html = if (isMarkdown) {
             WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(title, content)
@@ -549,7 +553,7 @@ class WizRepository(
 
         // If this note was created offline and hasn't been assigned a server docGuid yet, create it now
         if (existing?.isLocalOnly == true) {
-            val createdOutcome = createNote(title, category, content, isMarkdown)
+            val createdOutcome = createNote(title, normalizedCategory, content, isMarkdown)
             if (!createdOutcome.queuedOffline) {
                 dao.deleteNote(docGuid)
             }
@@ -584,7 +588,7 @@ class WizRepository(
                         kbGuid = kbGuid,
                         docGuid = docGuid,
                         title = title,
-                        category = category,
+                        category = normalizedCategory,
                         html = html,
                         resources = resourceNames
                     )
@@ -597,7 +601,7 @@ class WizRepository(
             val entity = NoteEntity(
                 docGuid = docGuid,
                 title = saved?.title?.ifBlank { null } ?: title,
-                category = saved?.category?.ifBlank { null } ?: category,
+                category = saved?.category?.ifBlank { null } ?: normalizedCategory,
                 abstractText = content.take(160),
                 htmlContent = html,
                 markdownContent = if (isMarkdown) content else null,
@@ -617,7 +621,7 @@ class WizRepository(
             val queued = (existing ?: NoteEntity(
                 docGuid = docGuid,
                 title = title,
-                category = category,
+                category = normalizedCategory,
                 abstractText = content.take(160),
                 htmlContent = html,
                 markdownContent = if (isMarkdown) content else null,
@@ -627,7 +631,7 @@ class WizRepository(
                 lastSyncedAt = 0L
             )).copy(
                 title = title,
-                category = category,
+                category = normalizedCategory,
                 abstractText = content.take(160),
                 htmlContent = html,
                 markdownContent = if (isMarkdown) content else null,
@@ -651,7 +655,7 @@ class WizRepository(
             saveNote(
                 docGuid = full.docGuid,
                 title = full.title,
-                category = targetCategory,
+                category = WizAccountTransferManager.normalizeCategory(targetCategory),
                 content = content,
                 isMarkdown = full.isMarkdown,
                 forceOverwrite = true

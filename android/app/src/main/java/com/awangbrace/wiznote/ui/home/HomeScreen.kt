@@ -61,6 +61,7 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -192,6 +193,7 @@ fun HomeScreen(
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var createFolderParent by remember { mutableStateOf("/") }
     var renameTargetFolder by remember { mutableStateOf<FolderTreeNode?>(null) }
+    var transferTargetFolder by remember { mutableStateOf<FolderTreeNode?>(null) }
     var moveTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
     var deleteTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
 
@@ -569,9 +571,96 @@ fun HomeScreen(
                 createFolderParent = target.path
                 showCreateFolderDialog = true
             },
+            onTransferToAccount = {
+                renameTargetFolder = null
+                transferTargetFolder = target
+            },
             onConfirmRename = { newName ->
                 renameTargetFolder = null
                 viewModel.renameFolder(target.path, newName)
+            }
+        )
+    }
+
+    transferTargetFolder?.let { folder ->
+        val otherAccounts = remember { viewModel.getOtherSavedAccounts() }
+        var selectedAccount by remember { mutableStateOf(otherAccounts.firstOrNull()) }
+        var targetParent by remember { mutableStateOf("/") }
+        var targetFolders by remember { mutableStateOf<List<String>>(listOf("/", "/My Notes/")) }
+        var isMoveMode by remember { mutableStateOf(false) }
+
+        LaunchedEffect(selectedAccount?.id) {
+            val acc = selectedAccount ?: return@LaunchedEffect
+            viewModel.loadTargetAccountFolders(acc) { loaded ->
+                targetFolders = (listOf("/") + loaded).distinct()
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { transferTargetFolder = null },
+            title = { Text("复制 / 移动目录「${folder.name}」") },
+            text = {
+                if (otherAccounts.isEmpty()) {
+                    Text("尚未保存其他账号。请先在设置或登录页登录过至少两个账号。")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("目标账号：", style = MaterialTheme.typography.labelMedium)
+                        otherAccounts.forEach { acc ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { selectedAccount = acc }
+                            ) {
+                                RadioButton(
+                                    selected = selectedAccount?.id == acc.id,
+                                    onClick = { selectedAccount = acc }
+                                )
+                                Text(acc.label, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        OutlinedTextField(
+                            value = targetParent,
+                            onValueChange = { targetParent = it },
+                            label = { Text("目标父目录") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (targetFolders.isNotEmpty()) {
+                            Text(
+                                text = "可选：${targetFolders.take(4).joinToString("、")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = !isMoveMode, onClick = { isMoveMode = false })
+                            Text("复制", modifier = Modifier.clickable { isMoveMode = false })
+                            Spacer(modifier = Modifier.width(12.dp))
+                            RadioButton(selected = isMoveMode, onClick = { isMoveMode = true })
+                            Text("移动（删除源目录笔记）", modifier = Modifier.clickable { isMoveMode = true })
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (otherAccounts.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            val acc = selectedAccount ?: return@TextButton
+                            transferTargetFolder = null
+                            viewModel.transferFolderToAccount(
+                                srcCategory = folder.path,
+                                target = acc,
+                                targetParentCategory = targetParent,
+                                move = isMoveMode
+                            )
+                        }
+                    ) { Text(if (isMoveMode) "移动" else "复制") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { transferTargetFolder = null }) { Text("取消") }
             }
         )
     }
@@ -859,6 +948,7 @@ private fun RenameFolderDialog(
     node: FolderTreeNode,
     onDismiss: () -> Unit,
     onCreateSubfolder: () -> Unit,
+    onTransferToAccount: () -> Unit,
     onConfirmRename: (String) -> Unit
 ) {
     var newName by remember { mutableStateOf(node.name) }
@@ -878,6 +968,11 @@ private fun RenameFolderDialog(
                     Icon(Icons.Default.CreateNewFolder, null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("在此目录下新建子文件夹")
+                }
+                TextButton(onClick = onTransferToAccount) {
+                    Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("复制 / 移动到其他账号...")
                 }
             }
         },

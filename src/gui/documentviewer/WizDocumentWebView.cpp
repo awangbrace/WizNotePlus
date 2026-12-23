@@ -1356,13 +1356,14 @@ void WizDocumentWebView::onEditorLoadFinished(bool ok)
  */
 void WizDocumentWebView::onEditorLinkClicked(QUrl url, QWebEnginePage::NavigationType navigationType, bool isMainFrame, WizWebEnginePage* page)
 {
+    Q_UNUSED(navigationType);
     if (!isMainFrame)
         return;
-    //
-    //page->stopCurrentNavigation(); // this will make document page become blank, so it was commented
-    //
+
     if (isInternalUrl(url))
     {
+        if (page)
+            page->stopCurrentNavigation();
         QString strUrl = url.toString();
         switch (GetWizUrlType(strUrl)) {
         case WizUrl_Document:
@@ -1375,51 +1376,21 @@ void WizDocumentWebView::onEditorLinkClicked(QUrl url, QWebEnginePage::Navigatio
             }
             return;
         default:
-            qDebug() << QString("%1 is a wiz internal url , but we can not identify it");
+            qDebug() << QString("%1 is a wiz internal url , but we can not identify it").arg(strUrl);
             return;
         }
     }
     else
     {
-        const QString scheme = url.scheme().toLower();
-        if (scheme == QLatin1String("http") || scheme == QLatin1String("https"))
+        if (tryOpenWappNoteUrl(url))
         {
-            static const QRegularExpression wappFolderRe(
-                        QStringLiteral("^/wapp/folder/([^/?#]+)/?$"),
-                        QRegularExpression::CaseInsensitiveOption);
-            const QRegularExpressionMatch match = wappFolderRe.match(url.path());
-            if (match.hasMatch())
-            {
-                const QUrlQuery query(url);
-                QString docGuid = query.queryItemValue(QStringLiteral("docGuid"));
-                if (docGuid.isEmpty())
-                    docGuid = query.queryItemValue(QStringLiteral("docguid"));
-                if (!docGuid.isEmpty())
-                {
-                    const QString kbGuid = match.captured(1);
-                    WizDatabase& targetDb = m_dbMgr.db(kbGuid);
-                    WIZDOCUMENTDATA localDoc;
-                    if (targetDb.documentFromGuid(docGuid, localDoc))
-                    {
-                        const QString wizUrl = QStringLiteral("wiz://open_document?guid=%1&kbguid=%2")
-                                .arg(docGuid, kbGuid);
-                        qDebug() << "Open Wiz web link internally:" << wizUrl;
-                        viewDocumentByUrl(wizUrl);
-                        return;
-                    }
-                    // Fallback: check private DB in case the link references the default personal KB
-                    WIZDOCUMENTDATA privateDoc;
-                    if (m_dbMgr.db().documentFromGuid(docGuid, privateDoc))
-                    {
-                        const QString wizUrl = QStringLiteral("wiz://open_document?guid=%1&kbguid=%2")
-                                .arg(docGuid, m_dbMgr.db().kbGUID());
-                        qDebug() << "Open Wiz web link in private DB:" << wizUrl;
-                        viewDocumentByUrl(wizUrl);
-                        return;
-                    }
-                }
-            }
+            if (page)
+                page->stopCurrentNavigation();
+            return;
         }
+
+        if (page)
+            page->stopCurrentNavigation();
 
         QString strUrl = url.toString();
         if (strUrl.left(12) == "http://file/")
@@ -1431,6 +1402,54 @@ void WizDocumentWebView::onEditorLinkClicked(QUrl url, QWebEnginePage::Navigatio
         QDesktopServices::openUrl(strUrl);
         return;
     }
+}
+
+bool WizDocumentWebView::tryOpenWappNoteUrl(const QUrl& url)
+{
+    QString kbGuid;
+    QString docGuid;
+    if (!WizTryParseWappNoteUrl(url.toString(), kbGuid, docGuid))
+        return false;
+
+    auto openIfFound = [this, &docGuid](WizDatabase& db) -> bool {
+        WIZDOCUMENTDATA localDoc;
+        if (db.documentFromGuid(docGuid, localDoc))
+        {
+            const QString wizUrl = QStringLiteral("wiz://open_document?guid=%1&kbguid=%2")
+                    .arg(docGuid, db.kbGUID());
+            qDebug() << "Open Wiz web link internally:" << wizUrl;
+            viewDocumentByUrl(wizUrl);
+            return true;
+        }
+        return false;
+    };
+
+    // Never call m_dbMgr.db(kbGuid) without checking isOpened(kbGuid) first,
+    // because db() recursively calls open(kbGuid) while holding m_mutex.
+    if (!kbGuid.isEmpty() && m_dbMgr.isOpened(kbGuid))
+    {
+        if (openIfFound(m_dbMgr.db(kbGuid)))
+            return true;
+    }
+
+    if (openIfFound(m_dbMgr.db()))
+        return true;
+
+    for (int i = 0; i < m_dbMgr.count(); ++i)
+    {
+        if (openIfFound(m_dbMgr.at(i)))
+            return true;
+    }
+
+    return false;
+}
+
+void WizDocumentWebView::openLinkFromEditor(const QString& strUrl)
+{
+    const QString trimmed = strUrl.trimmed();
+    if (trimmed.isEmpty())
+        return;
+    onEditorLinkClicked(QUrl(trimmed), QWebEnginePage::NavigationTypeLinkClicked, true, nullptr);
 }
 
 bool WizDocumentWebView::isInternalUrl(const QUrl& url)

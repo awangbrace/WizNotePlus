@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -565,6 +566,38 @@ class WizViewModel(
         }
     }
 
+    fun openNoteByGuid(docGuid: String) {
+        val cleanGuid = docGuid.trim()
+        if (cleanGuid.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                isLoading = true,
+                errorMessage = null,
+                activeConflict = null
+            )
+        }
+        viewModelScope.launch {
+            runCatching { repository.loadNoteDetail(cleanGuid, forceRefresh = true) }
+                .onSuccess { full ->
+                    _uiState.update {
+                        it.copy(
+                            activeNote = full,
+                            route = ScreenRoute.EDITOR,
+                            isLoading = false
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = "打开链接笔记失败: ${err.message}"
+                        )
+                    }
+                }
+        }
+    }
+
     fun createNewNote(title: String, category: String, asMarkdown: Boolean) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
@@ -872,6 +905,51 @@ class WizViewModel(
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(isLoading = false, errorMessage = "跨账号传输失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun transferFolderToAccount(
+        srcCategory: String,
+        target: SavedAccount,
+        targetParentCategory: String,
+        move: Boolean,
+        onDone: (() -> Unit)? = null
+    ) {
+        val normSrc = WizAccountTransferManager.normalizeCategory(srcCategory)
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching {
+                val allNotes = repository.observeAllNotes().first()
+                val matchingNotes = allNotes.filter { note ->
+                    val noteCat = WizAccountTransferManager.normalizeCategory(note.category)
+                    noteCat == normSrc || noteCat.startsWith(normSrc)
+                }
+                WizAccountTransferManager.transferFolder(
+                    sourceRepo = repository,
+                    sessionStore = sessionStore,
+                    srcCategory = normSrc,
+                    notesInFolder = matchingNotes,
+                    target = target,
+                    targetParentCategory = targetParentCategory,
+                    move = move
+                )
+            }.onSuccess { count ->
+                val action = if (move) "移动" else "复制"
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        statusMessage = "目录 $normSrc：已${action} $count 篇笔记到 ${target.label}"
+                    )
+                }
+                if (move) {
+                    syncAll(full = false)
+                }
+                onDone?.invoke()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isLoading = false, errorMessage = "跨账号目录传输失败：${err.message}")
                 }
             }
         }

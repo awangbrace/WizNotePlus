@@ -1,5 +1,7 @@
 package com.awangbrace.wiznote.domain
 
+import java.net.URI
+import java.net.URLDecoder
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -62,6 +64,52 @@ object WizHtmlMarkdownConverter {
         } else {
             "$title (冲突副本 $ts)"
         }
+    }
+
+    /**
+     * Extracts the target document GUID from either:
+     * - `http(s)://<host>/wapp/folder/<kbGuid>?...docGuid=<docGuid>`
+     * - `wiz://open_document?...guid=<docGuid>`
+     */
+    fun extractInternalDocGuidFromUrl(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return null
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+            val rawQuery = uri.rawQuery ?: return null
+            val params = rawQuery.split('&')
+                .mapNotNull { part ->
+                    val idx = part.indexOf('=')
+                    if (idx <= 0) null
+                    else {
+                        val key = part.substring(0, idx).lowercase(Locale.US)
+                        val value = URLDecoder.decode(part.substring(idx + 1), "UTF-8")
+                        key to value
+                    }
+                }
+                .toMap()
+
+            when (scheme) {
+                "http", "https" -> {
+                    val path = uri.path.orEmpty()
+                    if (Regex("""^/wapp/folder/[^/?#]+/?$""", RegexOption.IGNORE_CASE).matches(path)) {
+                        params["docguid"]?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                }
+                "wiz" -> {
+                    val hostOrPath = (uri.host.orEmpty() + uri.path.orEmpty()).lowercase(Locale.US)
+                    if (hostOrPath.contains("open_document")) {
+                        params["guid"]?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+        }.getOrNull()
     }
 
     private val BODY_REGEX = Regex("""<body[^>]*>([\s\S]*?)</body>""", RegexOption.IGNORE_CASE)

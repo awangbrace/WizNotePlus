@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.net.http.SslError
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
@@ -1461,6 +1462,33 @@ private fun WizNoteWebView(
                     "WizBridge"
                 )
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val url = request?.url?.toString() ?: return false
+                        if (url.startsWith("#") || url.startsWith("about:")) {
+                            return false
+                        }
+                        val docGuid = WizHtmlMarkdownConverter.extractInternalDocGuidFromUrl(url)
+                        if (!docGuid.isNullOrBlank()) {
+                            mainHandler.post { viewModel.openNoteByGuid(docGuid) }
+                            return true
+                        }
+                        if (url.startsWith("http://", ignoreCase = true) ||
+                            url.startsWith("https://", ignoreCase = true)
+                        ) {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            }
+                            return true
+                        }
+                        return false
+                    }
+
                     override fun onReceivedSslError(
                         view: WebView?,
                         handler: SslErrorHandler?,

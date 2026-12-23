@@ -1,4 +1,4 @@
-﻿#include "WizSettings.h"
+#include "WizSettings.h"
 #include "WizWebSettingsDialog.h"
 
 #include <algorithm>
@@ -25,6 +25,9 @@
 #include <QNetworkRequest>
 #include <QNetworkReply>
 #include <QLocale>
+#include <QUrl>
+#include <QUrlQuery>
+#include <QRegularExpression>
 
 #include "utils/WizLogger.h"
 #include "utils/WizPathResolve.h"
@@ -2636,12 +2639,43 @@ QString GetParamFromWizKMURL(const QString& strURL, const QString& strParamName)
     QStringList paramList = strParams.split('&');
     QString strParaFlag = strParamName + "=";
     foreach (QString strParam, paramList) {
-        if (strParam.contains(strParaFlag)) {
-            return strParam.remove(strParaFlag);
+        if (strParam.startsWith(strParaFlag, Qt::CaseInsensitive)) {
+            return strParam.mid(strParaFlag.length());
         }
     }
 
     return QString();
+}
+
+bool WizTryParseWappNoteUrl(const QString& strUrl, QString& outKbGuid, QString& outDocGuid)
+{
+    outKbGuid.clear();
+    outDocGuid.clear();
+
+    const QUrl url(strUrl.trimmed());
+    const QString scheme = url.scheme().toLower();
+    if (scheme != QLatin1String("http") && scheme != QLatin1String("https"))
+        return false;
+
+    static const QRegularExpression wappFolderRe(
+                QStringLiteral("^/wapp/folder/([^/?#]+)/?$"),
+                QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = wappFolderRe.match(url.path());
+    if (!match.hasMatch())
+        return false;
+
+    const QUrlQuery query(url);
+    QString docGuid = query.queryItemValue(QStringLiteral("docGuid"), QUrl::FullyDecoded);
+    if (docGuid.isEmpty())
+        docGuid = query.queryItemValue(QStringLiteral("docguid"), QUrl::FullyDecoded);
+
+    const QString kbGuid = match.captured(1);
+    if (kbGuid.isEmpty() || docGuid.isEmpty())
+        return false;
+
+    outKbGuid = kbGuid;
+    outDocGuid = docGuid;
+    return true;
 }
 
 
