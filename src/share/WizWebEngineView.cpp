@@ -18,6 +18,7 @@
 #include <QMessageBox>
 #include <QMargins>
 #include <QInputDialog>
+#include <QWebEngineCertificateError>
 
 #ifdef Q_OS_MAC
 #include "mac/WizMacHelper.h"
@@ -34,6 +35,7 @@
 #include "gui/documentviewer/WizDocumentView.h"
 #include "share/WizSettings.h"
 #include "share/WizMisc.h"
+#include "sync/WizApiEntry.h"
 #include "database/WizDatabaseManager.h"
 #include "database/WizDatabase.h"
 #include "widgets/DownloadManagerWidget.h"
@@ -242,6 +244,30 @@ bool WizWebEnginePage::javaScriptPrompt(const QUrl &securityOrigin, const QStrin
         *result = QInputDialog::getText(view(), QStringLiteral("Javascript Prompt"), msg,
                                         QLineEdit::Normal, defaultValue, &ret);
     return ret;
+}
+
+bool WizWebEnginePage::certificateError(const QWebEngineCertificateError &certificateError)
+{
+    if (!certificateError.isOverridable()
+            || certificateError.error() != QWebEngineCertificateError::CertificateAuthorityInvalid)
+    {
+        return false;
+    }
+
+    const QUrl targetUrl = certificateError.url();
+    const QUrl serverUrl(WizCommonApiEntry::asServerUrl());
+    const QString targetHost = targetUrl.host();
+    const QString serverHost = serverUrl.host();
+    if (!targetHost.isEmpty() && !serverHost.isEmpty()
+            && targetHost.compare(serverHost, Qt::CaseInsensitive) == 0
+            && targetUrl.port(443) == serverUrl.port(443))
+    {
+        qWarning() << "Allowing self-signed CA error for configured server"
+                   << targetHost << ":" << targetUrl.port(443)
+                   << certificateError.errorDescription();
+        return true;
+    }
+    return false;
 }
 
 

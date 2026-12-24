@@ -17,7 +17,7 @@
     var COMPACT_WIDTH = 720;
     var RENDER_DELAY = 300;
     var SYNC_GUARD_MS = 90;
-    var RENDER_TIMEOUT_MS = 6000;
+    var RENDER_TIMEOUT_MS = 10000;
     var FRONTMATTER_BAR_CLASS = 'wiz-frontmatter';
     var MERMAID_CONTAINER_CLASS = 'wiz-mermaid';
     var MERMAID_SCRIPT_REL = 'dependency/mermaid/mermaid.min.js';
@@ -195,7 +195,9 @@
             '#' + PREVIEW_ID + ' .' + MERMAID_CONTAINER_CLASS + '[aria-busy="true"] { color: rgba(127,127,127,.85); font-size: 13px; }',
             '#' + PREVIEW_ID + ' .' + MERMAID_CONTAINER_CLASS + ' svg { max-width: 100%; height: auto; }',
             '#' + PREVIEW_ID + ' .wiz-mermaid-error { text-align: left; padding: 10px 12px; border: 1px solid rgba(200,80,80,.45); border-radius: 6px; background: rgba(200,80,80,.06); }',
-            '#' + PREVIEW_ID + ' .wiz-mermaid-error pre { margin: 8px 0 0; background: rgba(127,127,127,.1); }'
+            '#' + PREVIEW_ID + ' .wiz-mermaid-error pre { margin: 8px 0 0; background: rgba(127,127,127,.1); }',
+            '#' + PREVIEW_ID + ' .wiz-split-fallback-notice { margin: 0 0 10px; padding: 6px 10px; border-radius: 4px; font-size: 12px; color: inherit; background: rgba(200, 140, 40, .12); border: 1px solid rgba(200, 140, 40, .45); }',
+            '#' + PREVIEW_ID + ' pre.wiz-split-fallback { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; margin: 0; font-family: Consolas, "Liberation Mono", Menlo, monospace; font-size: 13px; line-height: 1.6; }'
         ].join('\n');
         var style = document.createElement('style');
         style.id = STYLE_ID;
@@ -971,6 +973,24 @@
         }, RENDER_DELAY);
     }
 
+    function renderFallbackText(preview, src, err) {
+        if (!preview) {
+            return;
+        }
+        preview.innerHTML = '';
+        if (err) {
+            var notice = document.createElement('div');
+            notice.className = 'wiz-split-fallback-notice';
+            var msg = err.name ? err.name + ': ' + err.message : String(err);
+            notice.textContent = '预览渲染失败，已保留原始 Markdown（' + msg + '）';
+            preview.appendChild(notice);
+        }
+        var pre = document.createElement('pre');
+        pre.className = 'wiz-split-fallback';
+        pre.textContent = src;
+        preview.appendChild(pre);
+    }
+
     function renderNow() {
         if (!state.active || !state.preview) {
             return;
@@ -1041,7 +1061,7 @@
             }
             if (state.preview) {
                 invalidateScrollAnchors();
-                state.preview.textContent = src;
+                renderFallbackText(state.preview, src, err);
             }
             if (state.active && state.renderFailures < 4) {
                 setTimeout(function () {
@@ -1061,7 +1081,7 @@
             } else if (window.WizEditor && typeof window.WizEditor.renderMarkdown === 'function') {
                 window.WizEditor.renderMarkdown(preview, prepared.markdown, finishSuccess);
             } else {
-                preview.textContent = src;
+                renderFallbackText(preview, src, new Error('WizEditor.renderMarkdown unavailable'));
                 finishSuccess();
             }
         } catch (e) {

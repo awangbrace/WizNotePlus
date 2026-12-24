@@ -1074,18 +1074,18 @@ void WizDocumentWebView::enableEditor(WizEditorMode mode)
         if (mode == modeSplit)
             page()->runJavaScript(markdownFlag +
                                   "window.__wizSplitModeTarget='split';"
-                                  "WizEditor.on(function(){if(window.__wizSplitModeTarget==='split'&&window.WizSplitView) WizSplitView.start();});"
-                                  "if(window.WizSplitView) WizSplitView.start();");
+                                  "WizEditor.on(function(){window.__wizEditorReadyForSplit=true;if(window.__wizSplitModeTarget==='split'&&window.WizSplitView) WizSplitView.start();});"
+                                  "if(window.__wizEditorReadyForSplit&&window.WizSplitView) WizSplitView.start();");
         else
             page()->runJavaScript(markdownFlag +
                                   "window.__wizSplitModeTarget='editor';"
-                                  "WizEditor.on(function(){if(window.__wizSplitModeTarget==='editor'&&window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
+                                  "WizEditor.on(function(){window.__wizEditorReadyForSplit=true;if(window.__wizSplitModeTarget==='editor'&&window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
                                   "if(window.WizSplitView){WizSplitView.ensureEscapeHandler();WizSplitView.stop();}");
         setFocus();
     }
     else
     {
-        QString code = markdownFlag + QString("window.__wizSplitModeTarget='reader';"
+        QString code = markdownFlag + QString("window.__wizSplitModeTarget='reader';window.__wizEditorReadyForSplit=false;"
                                "if(window.WizSplitView) WizSplitView.stop();"
                                "WizEditor.off({reader: {type:'%1'}});").arg(getNoteType());
         //
@@ -1299,15 +1299,14 @@ void WizDocumentWebView::onEditorLoadFinished(bool ok)
     if (isEditing()) {
         // Open rich text editor when doc is in edit mode
         if (m_currentEditorMode == modeSplit)
-            strCode += "window.__wizSplitModeTarget='split';"
-                       "WizEditor.on(function(){if(window.__wizSplitModeTarget==='split'&&window.WizSplitView) WizSplitView.start();});"
-                       "if(window.WizSplitView) WizSplitView.start();";
+            strCode += "window.__wizSplitModeTarget='split';window.__wizEditorReadyForSplit=false;"
+                       "WizEditor.on(function(){window.__wizEditorReadyForSplit=true;if(window.__wizSplitModeTarget==='split'&&window.WizSplitView) WizSplitView.start();});";
         else
-            strCode += "window.__wizSplitModeTarget='editor';"
-                       "WizEditor.on(function(){if(window.__wizSplitModeTarget==='editor'&&window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
+            strCode += "window.__wizSplitModeTarget='editor';window.__wizEditorReadyForSplit=false;"
+                       "WizEditor.on(function(){window.__wizEditorReadyForSplit=true;if(window.__wizSplitModeTarget==='editor'&&window.WizSplitView) WizSplitView.ensureEscapeHandler();});"
                        "if(window.WizSplitView){WizSplitView.ensureEscapeHandler();WizSplitView.stop();}";
     } else {
-        strCode += "window.__wizSplitModeTarget='reader';"
+        strCode += "window.__wizSplitModeTarget='reader';window.__wizEditorReadyForSplit=false;"
                    "if(window.WizSplitView) WizSplitView.stop();";
         // Close rich text editor when doc is in read mode
         if (keywords.isEmpty()) {
