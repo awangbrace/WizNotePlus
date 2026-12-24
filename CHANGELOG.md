@@ -3,6 +3,13 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
 仓库唯一版本真源为根目录 [`VERSION`](VERSION)，发布标签格式为 `v<MAJOR>.<MINOR>.<PATCH>`（预发布为 `v<MAJOR>.<MINOR>.<PATCH>-<label>.<N>`）。
 
+## [2.13.3] - 2026-12-24
+
+### Fixed
+- **PC 分屏预览超时与降级提示**：`share/files/wizeditor/wizSplitView.js` 将 `RENDER_TIMEOUT_MS` 从 `6000` 调整为 `10000`，新增 `.wiz-split-fallback-notice` / `pre.wiz-split-fallback` 样式与 `renderFallbackText` 回退逻辑，渲染失败时降级显示源码文本。
+- **PC 编辑器就绪保护**：`WizDocumentWebView` 在 `enableEditor` 与 `onEditorLoadFinished` 中增加 `window.__wizEditorReadyForSplit` 守卫，确保分屏预览等待 `WizEditor.on(...)` 就绪后再绑定。
+- **WebEngine 放行已配置服务器自签 CA**：`WizWebEnginePage::certificateError` 仅对 `WizCommonApiEntry::asServerUrl()` 配置的相同 host/port 放行 `CertificateAuthorityInvalid`。
+
 ## [2.13.2] - 2026-12-23
 
 ### Added / Changed
