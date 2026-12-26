@@ -87,6 +87,25 @@ data class HistoryVersionDto(
     @SerializedName("dataMd5") val dataMd5: String? = null
 )
 
+data class GroupDto(
+    @SerializedName("kbGuid") val kbGuid: String = "",
+    @SerializedName("name") val name: String = "",
+    @SerializedName("kbServer") val kbServer: String? = null,
+    @SerializedName("bizGuid") val bizGuid: String? = null,
+    @SerializedName("bizName") val bizName: String? = null,
+    @SerializedName("note") val note: String? = null,
+    @SerializedName("type") val type: String? = null,
+    @SerializedName("ownerGuid") val ownerGuid: String? = null,
+    @SerializedName("userGroup") val userGroup: Int = 1000,
+    @SerializedName("isKbOwner") val isKbOwner: String? = null,
+    @SerializedName("isEncrypt") val isEncrypt: String? = null
+) {
+    val isOwner: Boolean get() = isKbOwner.equals("1", true) || isKbOwner.equals("true", true)
+    val isEncrypted: Boolean get() = isEncrypt.equals("1", true) || isEncrypt.equals("true", true)
+    // WIZ_USERGROUP_READER = 1000 in PC client (src/share/WizObject.h)
+    val isReadOnly: Boolean get() = !isOwner && userGroup >= 1000
+}
+
 data class TagDto(
     @SerializedName("tagGuid") val tagGuid: String = "",
     @SerializedName("name") val name: String = "",

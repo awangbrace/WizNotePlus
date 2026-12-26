@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -182,6 +183,7 @@ fun HomeScreen(
 ) {
     val folders by viewModel.folders.collectAsState()
     val tags by viewModel.tags.collectAsState()
+    val groups by viewModel.groups.collectAsState()
     val notes by viewModel.notes.collectAsState()
     val pendingUploadCount by viewModel.pendingUploadCount.collectAsState()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -241,10 +243,30 @@ fun HomeScreen(
                     contentPadding = PaddingValues(vertical = 8.dp, horizontal = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    if (uiState.activeGroupName != null) {
+                        item {
+                            NavigationDrawerItem(
+                                icon = { Icon(Icons.Default.Description, null) },
+                                label = { Text("返回个人笔记", fontWeight = FontWeight.Medium) },
+                                selected = false,
+                                onClick = {
+                                    viewModel.selectPersonalKb()
+                                    scope.launch { drawerState.close() }
+                                }
+                            )
+                        }
+                    }
                     item {
                         NavigationDrawerItem(
                             icon = { Icon(Icons.Default.Description, null) },
-                            label = { Text("全部笔记", fontWeight = FontWeight.Medium) },
+                            label = {
+                                Text(
+                                    text = uiState.activeGroupName?.let { "$it · 全部笔记" } ?: "全部笔记",
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             badge = {
                                 val total = folderTree.sumOf { it.totalNoteCount }
                                 if (total > 0) Text(total.toString())
@@ -327,6 +349,32 @@ fun HomeScreen(
                         )
                     }
 
+                    if (groups.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "共享目录 / 群组",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                        items(groups, key = { "group_${it.kbGuid}" }) { group ->
+                            val selected = uiState.activeKbGuid == group.kbGuid
+                            NavigationDrawerItem(
+                                icon = { Icon(Icons.Default.Groups, null, modifier = Modifier.size(18.dp)) },
+                                label = { Text(group.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                badge = if (group.isReadOnly) {
+                                    { Text("只读", style = MaterialTheme.typography.labelSmall) }
+                                } else null,
+                                selected = selected,
+                                onClick = {
+                                    viewModel.selectGroupKb(group)
+                                    scope.launch { drawerState.close() }
+                                }
+                            )
+                        }
+                    }
+
                     if (tags.isNotEmpty()) {
                         item {
                             Text(
@@ -352,7 +400,7 @@ fun HomeScreen(
                 }
 
                 HorizontalDivider()
-                NavigationDrawerItem(
+                if (!uiState.activeGroupReadOnly) NavigationDrawerItem(
                     icon = { Icon(Icons.Default.CreateNewFolder, null) },
                     label = { Text("新建文件夹") },
                     selected = false,
@@ -389,12 +437,13 @@ fun HomeScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
                         } else {
-                            val titleText = when (val f = uiState.activeFilter) {
+                            val baseTitle = when (val f = uiState.activeFilter) {
                                 is NoteFilter.All -> "全部笔记"
                                 is NoteFilter.Starred -> "星标收藏"
                                 is NoteFilter.Tag -> "# ${f.name}"
                                 is NoteFilter.Category -> f.path.trim('/').split('/').lastOrNull { it.isNotBlank() } ?: "全部笔记"
                             }
+                            val titleText = uiState.activeGroupName?.let { "$it · $baseTitle" } ?: baseTitle
                             Text(
                                 text = titleText,
                                 maxLines = 1,
@@ -452,8 +501,10 @@ fun HomeScreen(
                 )
             },
             floatingActionButton = {
-                FloatingActionButton(onClick = { showCreateNoteDialog = true }) {
-                    Icon(Icons.Default.Add, contentDescription = "新建笔记")
+                if (!uiState.activeGroupReadOnly) {
+                    FloatingActionButton(onClick = { showCreateNoteDialog = true }) {
+                        Icon(Icons.Default.Add, contentDescription = "新建笔记")
+                    }
                 }
             }
         ) { innerPadding ->

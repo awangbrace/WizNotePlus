@@ -27,6 +27,11 @@ interface WizApiService {
     ): WizResponse<Any>
 
     @GET
+    suspend fun getGroups(
+        @Url url: String
+    ): WizResponse<List<GroupDto>>
+
+    @GET
     suspend fun getCategories(
         @Url url: String
     ): WizResponse<List<String>>

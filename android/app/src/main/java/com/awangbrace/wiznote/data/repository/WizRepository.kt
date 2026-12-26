@@ -17,6 +17,7 @@ import com.awangbrace.wiznote.data.api.WizApiException
 import com.awangbrace.wiznote.data.api.WizHttpClientFactory
 import com.awangbrace.wiznote.data.api.WizResponse
 import com.awangbrace.wiznote.data.local.FolderEntity
+import com.awangbrace.wiznote.data.local.GroupEntity
 import com.awangbrace.wiznote.data.local.TagEntity
 import com.awangbrace.wiznote.data.local.NoteEntity
 import com.awangbrace.wiznote.data.local.SessionStore
@@ -56,20 +57,100 @@ class WizRepository(
     private val httpFactory: WizHttpClientFactory,
     private val dao: WizDao
 ) {
-    fun observeFolders(): Flow<List<FolderEntity>> = dao.observeFolders()
+    private val groupKbServerCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    fun observeAllNotes(): Flow<List<NoteEntity>> = dao.observeAllNotes()
+    private fun effectiveKbGuid(kbGuid: String?): String =
+        kbGuid?.takeIf { it.isNotBlank() } ?: sessionStore.kbGuid
 
-    fun observeNotesByCategory(category: String): Flow<List<NoteEntity>> =
-        dao.observeNotesByCategory(category)
+    private fun includeLegacyFlag(kbGuid: String): Int =
+        if (kbGuid.isBlank() || kbGuid == sessionStore.kbGuid) 1 else 0
+
+    private suspend fun resolveKbBase(kbGuid: String): String {
+        if (sessionStore.forcePrivateServerUrl || kbGuid.isBlank() || kbGuid == sessionStore.kbGuid) {
+            return sessionStore.effectiveKbBaseUrl
+        }
+        val cached = groupKbServerCache[kbGuid]?.takeIf { it.isNotBlank() }
+        if (cached != null) return cached
+        val group = dao.getGroups().firstOrNull { it.kbGuid == kbGuid }
+        val resolved = group?.kbServer?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+        if (resolved != null) {
+            groupKbServerCache[kbGuid] = resolved
+            return resolved
+        }
+        return sessionStore.effectiveKbBaseUrl
+    }
+
+    fun observeGroups(): Flow<List<GroupEntity>> = dao.observeGroups()
+
+    fun observeFolders(kbGuid: String? = null): Flow<List<FolderEntity>> {
+        val target = effectiveKbGuid(kbGuid)
+        return if (kbGuid == null) dao.observeFolders() else dao.observeFoldersByKb(target, includeLegacyFlag(target))
+    }
+
+    fun observeAllNotes(kbGuid: String? = null): Flow<List<NoteEntity>> {
+        val target = effectiveKbGuid(kbGuid)
+        return if (kbGuid == null) dao.observeAllNotes() else dao.observeAllNotesByKb(target, includeLegacyFlag(target))
+    }
+
+    fun observeNotesByCategory(category: String, kbGuid: String? = null): Flow<List<NoteEntity>> {
+        val target = effectiveKbGuid(kbGuid)
+        return if (kbGuid == null) dao.observeNotesByCategory(category) else dao.observeNotesByCategoryAndKb(target, includeLegacyFlag(target), category)
+    }
 
     fun observePendingCount(): Flow<Int> = dao.observePendingCount()
 
-    fun observeTags(): Flow<List<TagEntity>> = dao.observeTags()
+    fun observeTags(kbGuid: String? = null): Flow<List<TagEntity>> {
+        val target = effectiveKbGuid(kbGuid)
+        return if (kbGuid == null) dao.observeTags() else dao.observeTagsByKb(target, includeLegacyFlag(target))
+    }
 
-    fun observeStarredNotes(): Flow<List<NoteEntity>> = dao.observeStarredNotes()
+    fun observeStarredNotes(kbGuid: String? = null): Flow<List<NoteEntity>> {
+        val target = effectiveKbGuid(kbGuid)
+        return if (kbGuid == null) dao.observeStarredNotes() else dao.observeStarredNotesByKb(target, includeLegacyFlag(target))
+    }
 
-    fun observeNotesByTag(tagGuid: String): Flow<List<NoteEntity>> = dao.observeNotesByTag(tagGuid)
+    fun observeNotesByTag(tagGuid: String, kbGuid: String? = null): Flow<List<NoteEntity>> {
+        val target = effectiveKbGuid(kbGuid)
+        return if (kbGuid == null) dao.observeNotesByTag(tagGuid) else dao.observeNotesByTagAndKb(target, includeLegacyFlag(target), tagGuid)
+    }
+
+    suspend fun syncGroups(): List<GroupEntity> = withContext(Dispatchers.IO) {
+        val url = "${sessionStore.serverUrl}/as/user/groups?kbType=group"
+        val dtos = runCatching {
+            withAutoReauth { httpFactory.getApiService().getGroups(url) }
+        }.getOrNull()
+        if (dtos == null) {
+            val cached = dao.getGroups()
+            cached.forEach { g ->
+                val server = g.kbServer.trim().trimEnd('/')
+                if (server.isNotBlank()) groupKbServerCache[g.kbGuid] = server
+            }
+            return@withContext cached
+        }
+        val entities = dtos
+            .filter { it.kbGuid.isNotBlank() && it.name.isNotBlank() }
+            .map { dto ->
+                GroupEntity(
+                    kbGuid = dto.kbGuid,
+                    name = dto.name,
+                    kbServer = dto.kbServer.orEmpty().trim().trimEnd('/'),
+                    bizName = dto.bizName.orEmpty(),
+                    note = dto.note.orEmpty(),
+                    userGroup = dto.userGroup,
+                    isOwner = dto.isOwner,
+                    isEncrypted = dto.isEncrypted
+                )
+            }
+        groupKbServerCache.clear()
+        entities.forEach { g ->
+            if (g.kbServer.isNotBlank()) groupKbServerCache[g.kbGuid] = g.kbServer
+        }
+        dao.clearGroups()
+        if (entities.isNotEmpty()) {
+            dao.upsertGroups(entities)
+        }
+        entities
+    }
 
     suspend fun toggleStar(docGuid: String, starred: Boolean) = withContext(Dispatchers.IO) {
         dao.setNoteStarred(docGuid, starred)
@@ -166,11 +247,11 @@ class WizRepository(
         val pending = dao.getPendingNotes()
         if (pending.isEmpty()) return@withContext 0
 
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
         var uploaded = 0
 
         for (item in pending) {
+            val kbGuid = effectiveKbGuid(item.kbGuid)
+            val kbBase = resolveKbBase(kbGuid)
             val normalizedCategory = WizAccountTransferManager.normalizeCategory(item.category)
             val html = item.htmlContent ?: if (item.isMarkdown) {
                 WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(item.title, item.markdownContent.orEmpty())
@@ -247,19 +328,24 @@ class WizRepository(
      * 3. Preserves cached HTML/Markdown when remote modified timestamp hasn't changed, and never
      *    clobbers notes that still have local pending edits.
      */
-    suspend fun syncFoldersAndNotes(selectedCategory: String? = null): Int =
+    suspend fun syncFoldersAndNotes(
+        selectedCategory: String? = null,
+        targetKbGuid: String? = null
+    ): Int =
         withContext(Dispatchers.IO) {
             val flushed = runCatching { flushPendingUploads() }.getOrDefault(0)
 
-            val kbBase = sessionStore.effectiveKbBaseUrl
-            val kbGuid = sessionStore.kbGuid
+            val kbGuid = effectiveKbGuid(targetKbGuid)
+            val kbBase = resolveKbBase(kbGuid)
+            val includeLegacy = includeLegacyFlag(kbGuid)
+
             runCatching {
                 val remoteTags = withAutoReauth {
                     httpFactory.getApiService().getTags("$kbBase/ks/tag/all/$kbGuid")
                 }
                 if (remoteTags.isNotEmpty()) {
-                    dao.clearTags()
-                    dao.upsertTags(remoteTags.map { TagEntity(tagGuid = it.tagGuid, name = it.name) })
+                    dao.clearTagsByKb(kbGuid, includeLegacy)
+                    dao.upsertTags(remoteTags.map { TagEntity(tagGuid = it.tagGuid, name = it.name, kbGuid = kbGuid) })
                 }
             }
 
@@ -279,19 +365,19 @@ class WizRepository(
             for (path in targetFolders) {
                 val notes = runCatching { fetchAllCategoryNotes(kbBase, kbGuid, path) }
                     .getOrDefault(emptyList())
-                cacheNoteSummaries(notes)
+                cacheNoteSummaries(notes, kbGuid)
                 updatedCounts[path] = notes.size
             }
 
             if (selectedCategory == null) {
                 val folderEntities = folders.map { path ->
-                    FolderEntity(path = path, noteCount = updatedCounts[path] ?: 0)
+                    FolderEntity(path = path, noteCount = updatedCounts[path] ?: 0, kbGuid = kbGuid)
                 }
-                dao.clearFolders()
+                dao.clearFoldersByKb(kbGuid, includeLegacy)
                 dao.upsertFolders(folderEntities)
             } else {
                 val existingToUpdate = updatedCounts.map { (path, count) ->
-                    FolderEntity(path = path, noteCount = count)
+                    FolderEntity(path = path, noteCount = count, kbGuid = kbGuid)
                 }
                 if (existingToUpdate.isNotEmpty()) {
                     dao.upsertFolders(existingToUpdate)
@@ -325,7 +411,7 @@ class WizRepository(
         return all
     }
 
-    private suspend fun cacheNoteSummaries(dtos: List<NoteInfoDto>) {
+    private suspend fun cacheNoteSummaries(dtos: List<NoteInfoDto>, kbGuid: String = sessionStore.kbGuid) {
         val now = System.currentTimeMillis()
         val entities = mutableListOf<NoteEntity>()
         for (dto in dtos) {
@@ -353,7 +439,8 @@ class WizRepository(
                     isLocalOnly = false,
                     isStarred = existing?.isStarred ?: false,
                     tags = dto.tags.orEmpty(),
-                    attachmentCount = dto.attachmentCount
+                    attachmentCount = dto.attachmentCount,
+                    kbGuid = kbGuid
                 )
             )
         }
@@ -362,9 +449,9 @@ class WizRepository(
         }
     }
 
-    suspend fun createFolder(parent: String, child: String) = withContext(Dispatchers.IO) {
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
+    suspend fun createFolder(parent: String, child: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        val kbBase = resolveKbBase(kbGuid)
         val normalizedParent = if (parent.endsWith("/")) parent else "$parent/"
         withAutoReauthNullable {
             httpFactory.getApiService().createCategory(
@@ -372,12 +459,12 @@ class WizRepository(
                 request = CreateCategoryRequest(parent = normalizedParent, child = child.trim())
             )
         }
-        syncFoldersAndNotes(null)
+        syncFoldersAndNotes(null, kbGuid)
     }
 
-    suspend fun renameFolder(oldCategory: String, newName: String) = withContext(Dispatchers.IO) {
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
+    suspend fun renameFolder(oldCategory: String, newName: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        val kbBase = resolveKbBase(kbGuid)
         val trimmedOld = oldCategory.trim('/')
         val parentPath = trimmedOld.substringBeforeLast('/', "")
         val newCategory = if (parentPath.isBlank()) {
@@ -391,18 +478,22 @@ class WizRepository(
                 request = RenameCategoryRequest(oldCategory = oldCategory, newCategory = newCategory)
             )
         }
-        syncFoldersAndNotes(null)
+        syncFoldersAndNotes(null, kbGuid)
     }
 
-    suspend fun loadNoteDetail(docGuid: String, forceRefresh: Boolean = true): NoteEntity =
+    suspend fun loadNoteDetail(
+        docGuid: String,
+        forceRefresh: Boolean = true,
+        targetKbGuid: String? = null
+    ): NoteEntity =
         withContext(Dispatchers.IO) {
             val cached = dao.getNoteById(docGuid)
             if (cached?.hasPendingUpload == true || (!forceRefresh && cached?.htmlContent != null)) {
                 return@withContext cached
             }
 
-            val kbBase = sessionStore.effectiveKbBaseUrl
-            val kbGuid = sessionStore.kbGuid
+            val kbGuid = effectiveKbGuid(targetKbGuid ?: cached?.kbGuid)
+            val kbBase = resolveKbBase(kbGuid)
             val downloaded = withAutoReauthDownload {
                 httpFactory.getApiService().downloadNote(
                     url = "$kbBase/ks/note/download/$kbGuid/$docGuid",
@@ -446,7 +537,8 @@ class WizRepository(
                 isLocalOnly = false,
                 isStarred = cached?.isStarred ?: false,
                 tags = info?.tags ?: cached?.tags.orEmpty(),
-                attachmentCount = info?.attachmentCount ?: cached?.attachmentCount ?: 0
+                attachmentCount = info?.attachmentCount ?: cached?.attachmentCount ?: 0,
+                kbGuid = kbGuid
             )
             dao.upsertNote(entity)
             entity
@@ -456,10 +548,11 @@ class WizRepository(
         title: String,
         category: String,
         bodyText: String,
-        asMarkdown: Boolean
+        asMarkdown: Boolean,
+        targetKbGuid: String? = null
     ): SaveOutcome = withContext(Dispatchers.IO) {
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        val kbBase = resolveKbBase(kbGuid)
         val normalizedCategory = WizAccountTransferManager.normalizeCategory(category)
         val finalTitle = if (asMarkdown && !WizHtmlMarkdownConverter.isMarkdownTitle(title)) {
             "${title.trim()}.md"
@@ -502,7 +595,8 @@ class WizRepository(
                 lastSyncedAt = now,
                 serverDataModified = remoteMod,
                 hasPendingUpload = false,
-                isLocalOnly = false
+                isLocalOnly = false,
+                kbGuid = kbGuid
             )
             dao.upsertNote(entity)
             SaveOutcome(entity, queuedOffline = false)
@@ -522,7 +616,8 @@ class WizRepository(
                 lastSyncedAt = 0L,
                 serverDataModified = 0L,
                 hasPendingUpload = true,
-                isLocalOnly = true
+                isLocalOnly = true,
+                kbGuid = kbGuid
             )
             dao.upsertNote(entity)
             SaveOutcome(entity, queuedOffline = true)
@@ -538,12 +633,13 @@ class WizRepository(
         category: String,
         content: String,
         isMarkdown: Boolean,
-        forceOverwrite: Boolean = false
+        forceOverwrite: Boolean = false,
+        targetKbGuid: String? = null
     ): SaveOutcome = withContext(Dispatchers.IO) {
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
         val normalizedCategory = WizAccountTransferManager.normalizeCategory(category)
         val existing = dao.getNoteById(docGuid)
+        val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        val kbBase = resolveKbBase(kbGuid)
         val html = if (isMarkdown) {
             WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(title, content)
         } else {
@@ -553,7 +649,7 @@ class WizRepository(
 
         // If this note was created offline and hasn't been assigned a server docGuid yet, create it now
         if (existing?.isLocalOnly == true) {
-            val createdOutcome = createNote(title, normalizedCategory, content, isMarkdown)
+            val createdOutcome = createNote(title, normalizedCategory, content, isMarkdown, kbGuid)
             if (!createdOutcome.queuedOffline) {
                 dao.deleteNote(docGuid)
             }
@@ -611,7 +707,8 @@ class WizRepository(
                 lastSyncedAt = now,
                 serverDataModified = remoteMod,
                 hasPendingUpload = false,
-                isLocalOnly = false
+                isLocalOnly = false,
+                kbGuid = kbGuid
             )
             dao.upsertNote(entity)
             SaveOutcome(entity, queuedOffline = false)
@@ -628,7 +725,8 @@ class WizRepository(
                 created = now,
                 modified = now,
                 isMarkdown = isMarkdown,
-                lastSyncedAt = 0L
+                lastSyncedAt = 0L,
+                kbGuid = kbGuid
             )).copy(
                 title = title,
                 category = normalizedCategory,
@@ -799,8 +897,8 @@ class WizRepository(
     suspend fun deleteNote(docGuid: String) = withContext(Dispatchers.IO) {
         val existing = dao.getNoteById(docGuid)
         if (existing?.isLocalOnly != true) {
-            val kbBase = sessionStore.effectiveKbBaseUrl
-            val kbGuid = sessionStore.kbGuid
+            val kbGuid = effectiveKbGuid(existing?.kbGuid)
+            val kbBase = resolveKbBase(kbGuid)
             withAutoReauthNullable {
                 httpFactory.getApiService().deleteNote("$kbBase/ks/note/delete/$kbGuid/$docGuid/")
             }
@@ -812,10 +910,12 @@ class WizRepository(
         docGuid: String,
         fileName: String,
         mimeType: String,
-        bytes: ByteArray
+        bytes: ByteArray,
+        targetKbGuid: String? = null
     ): ResourceUploadResult = withContext(Dispatchers.IO) {
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
+        val existing = dao.getNoteById(docGuid)
+        val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        val kbBase = resolveKbBase(kbGuid)
         val kbPart = kbGuid.toRequestBody("text/plain".toMediaTypeOrNull())
         val docPart = docGuid.toRequestBody("text/plain".toMediaTypeOrNull())
         val fileBody = bytes.toRequestBody(mimeType.toMediaTypeOrNull())
@@ -831,10 +931,10 @@ class WizRepository(
         }
     }
 
-    suspend fun searchNotes(query: String): List<NoteEntity> = withContext(Dispatchers.IO) {
+    suspend fun searchNotes(query: String, targetKbGuid: String? = null): List<NoteEntity> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        val kbBase = resolveKbBase(kbGuid)
 
         val remote = runCatching {
             withAutoReauth {
@@ -846,7 +946,7 @@ class WizRepository(
         }.getOrNull()
 
         if (!remote.isNullOrEmpty()) {
-            cacheNoteSummaries(remote)
+            cacheNoteSummaries(remote, kbGuid)
             remote.map { dto ->
                 NoteEntity(
                     docGuid = dto.docGuid,
@@ -858,20 +958,29 @@ class WizRepository(
                     created = dto.created,
                     modified = dto.modified,
                     isMarkdown = WizHtmlMarkdownConverter.isMarkdownTitle(dto.title),
-                    lastSyncedAt = System.currentTimeMillis()
+                    lastSyncedAt = System.currentTimeMillis(),
+                    kbGuid = kbGuid
                 )
             }
         } else {
-            dao.searchLocalNotes(query)
+            dao.searchLocalNotesByKb(kbGuid, includeLegacyFlag(kbGuid), query)
         }
     }
 
-    fun noteViewBaseUrl(docGuid: String): String =
-        "${sessionStore.effectiveKbBaseUrl}/ks/note/view/${sessionStore.kbGuid}/$docGuid/"
+    fun noteViewBaseUrl(docGuid: String, targetKbGuid: String? = null): String {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        val kbBase = if (sessionStore.forcePrivateServerUrl || kbGuid.isBlank() || kbGuid == sessionStore.kbGuid) {
+            sessionStore.effectiveKbBaseUrl
+        } else {
+            groupKbServerCache[kbGuid]?.takeIf { it.isNotBlank() } ?: sessionStore.effectiveKbBaseUrl
+        }
+        return "$kbBase/ks/note/view/$kbGuid/$docGuid/"
+    }
 
-    suspend fun getNoteAttachments(docGuid: String): List<AttachmentDto> = withContext(Dispatchers.IO) {
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
+    suspend fun getNoteAttachments(docGuid: String, targetKbGuid: String? = null): List<AttachmentDto> = withContext(Dispatchers.IO) {
+        val existing = dao.getNoteById(docGuid)
+        val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        val kbBase = resolveKbBase(kbGuid)
         runCatching {
             withAutoReauth {
                 httpFactory.getApiService().getNoteAttachments("$kbBase/ks/note/attachments/$kbGuid/$docGuid")
@@ -879,10 +988,11 @@ class WizRepository(
         }.getOrDefault(emptyList())
     }
 
-    suspend fun downloadAttachmentToFile(docGuid: String, att: AttachmentDto, cacheDir: File): File =
+    suspend fun downloadAttachmentToFile(docGuid: String, att: AttachmentDto, cacheDir: File, targetKbGuid: String? = null): File =
         withContext(Dispatchers.IO) {
-            val kbBase = sessionStore.effectiveKbBaseUrl
-            val kbGuid = sessionStore.kbGuid
+            val existing = dao.getNoteById(docGuid)
+            val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+            val kbBase = resolveKbBase(kbGuid)
             val body = httpFactory.getApiService().downloadObject(
                 url = "$kbBase/ks/object/download/$kbGuid/$docGuid",
                 objType = "attachment",
@@ -897,9 +1007,10 @@ class WizRepository(
             outFile
         }
 
-    suspend fun getHistoryVersions(docGuid: String): List<HistoryVersionDto> = withContext(Dispatchers.IO) {
-        val kbBase = sessionStore.effectiveKbBaseUrl
-        val kbGuid = sessionStore.kbGuid
+    suspend fun getHistoryVersions(docGuid: String, targetKbGuid: String? = null): List<HistoryVersionDto> = withContext(Dispatchers.IO) {
+        val existing = dao.getNoteById(docGuid)
+        val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        val kbBase = resolveKbBase(kbGuid)
         runCatching {
             withAutoReauth {
                 httpFactory.getApiService().getHistoryList(
@@ -921,8 +1032,11 @@ class WizRepository(
     }
 
     suspend fun clearLocalCache() = withContext(Dispatchers.IO) {
+        groupKbServerCache.clear()
         dao.clearNotes()
         dao.clearFolders()
+        dao.clearTags()
+        dao.clearGroups()
     }
 
     suspend fun getCachedNoteCount(): Int = withContext(Dispatchers.IO) {

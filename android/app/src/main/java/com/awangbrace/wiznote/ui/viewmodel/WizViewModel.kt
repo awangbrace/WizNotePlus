@@ -14,6 +14,7 @@ import com.awangbrace.wiznote.data.api.HistoryVersionDto
 import com.awangbrace.wiznote.data.api.NoteConflictException
 import com.awangbrace.wiznote.data.api.WizHttpClientFactory
 import com.awangbrace.wiznote.data.local.FolderEntity
+import com.awangbrace.wiznote.data.local.GroupEntity
 import com.awangbrace.wiznote.data.local.TagEntity
 import com.awangbrace.wiznote.data.local.NoteEntity
 import com.awangbrace.wiznote.data.local.SavedAccount
@@ -89,7 +90,10 @@ data class WizUiState(
     val activeAttachments: List<AttachmentDto> = emptyList(),
     val activeHistory: List<HistoryVersionDto> = emptyList(),
     val shortcutOpenNewNote: Boolean = false,
-    val shortcutOpenSearch: Boolean = false
+    val shortcutOpenSearch: Boolean = false,
+    val activeKbGuid: String = "",
+    val activeGroupName: String? = null,
+    val activeGroupReadOnly: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -101,33 +105,41 @@ class WizViewModel(
 
     private val _uiState = MutableStateFlow(
         WizUiState(
-            route = if (sessionStore.isLoggedIn) ScreenRoute.HOME else ScreenRoute.LOGIN
+            route = if (sessionStore.isLoggedIn) ScreenRoute.HOME else ScreenRoute.LOGIN,
+            activeKbGuid = sessionStore.kbGuid
         )
     )
     val uiState: StateFlow<WizUiState> = _uiState.asStateFlow()
 
+    private val activeKbGuidFlow = MutableStateFlow(sessionStore.kbGuid)
     private val selectedCategoryFlow = MutableStateFlow<String?>(null)
     private val activeFilterFlow = MutableStateFlow<NoteFilter>(NoteFilter.All)
     private val sortOrderFlow = MutableStateFlow(NoteSortOrder.MODIFIED_DESC)
 
-    val folders: StateFlow<List<FolderEntity>> = repository.observeFolders()
+    val groups: StateFlow<List<GroupEntity>> = repository.observeGroups()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val tags: StateFlow<List<TagEntity>> = repository.observeTags()
+    val folders: StateFlow<List<FolderEntity>> = activeKbGuidFlow
+        .flatMapLatest { kb -> repository.observeFolders(kb) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val tags: StateFlow<List<TagEntity>> = activeKbGuidFlow
+        .flatMapLatest { kb -> repository.observeTags(kb) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val pendingUploadCount: StateFlow<Int> = repository.observePendingCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     val notes: StateFlow<List<NoteEntity>> = combine(
-        activeFilterFlow.flatMapLatest { filter ->
-            when (filter) {
-                is NoteFilter.All -> repository.observeAllNotes()
-                is NoteFilter.Starred -> repository.observeStarredNotes()
-                is NoteFilter.Category -> repository.observeNotesByCategory(filter.path)
-                is NoteFilter.Tag -> repository.observeNotesByTag(filter.tagGuid)
-            }
-        },
+        combine(activeKbGuidFlow, activeFilterFlow) { kb, filter -> kb to filter }
+            .flatMapLatest { (kb, filter) ->
+                when (filter) {
+                    is NoteFilter.All -> repository.observeAllNotes(kb)
+                    is NoteFilter.Starred -> repository.observeStarredNotes(kb)
+                    is NoteFilter.Category -> repository.observeNotesByCategory(filter.path, kb)
+                    is NoteFilter.Tag -> repository.observeNotesByTag(filter.tagGuid, kb)
+                }
+            },
         sortOrderFlow
     ) { list, sort ->
         val comparator = when (sort) {
@@ -330,7 +342,21 @@ class WizViewModel(
                 )
             }.onSuccess {
                 sessionStore.saveOrUpdateCurrentAccount()
-                _uiState.update { it.copy(isLoading = false, route = ScreenRoute.HOME) }
+                val personalKb = sessionStore.kbGuid
+                activeKbGuidFlow.value = personalKb
+                selectedCategoryFlow.value = null
+                activeFilterFlow.value = NoteFilter.All
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        route = ScreenRoute.HOME,
+                        activeKbGuid = personalKb,
+                        activeGroupName = null,
+                        activeGroupReadOnly = false,
+                        selectedCategory = null,
+                        activeFilter = NoteFilter.All
+                    )
+                }
                 syncAll(full = true)
             }.onFailure { err ->
                 _uiState.update {
@@ -343,12 +369,52 @@ class WizViewModel(
         }
     }
 
+    fun selectPersonalKb() {
+        val personalKb = sessionStore.kbGuid
+        activeKbGuidFlow.value = personalKb
+        selectedCategoryFlow.value = null
+        activeFilterFlow.value = NoteFilter.All
+        _uiState.update {
+            it.copy(
+                activeKbGuid = personalKb,
+                activeGroupName = null,
+                activeGroupReadOnly = false,
+                selectedCategory = null,
+                activeFilter = NoteFilter.All,
+                searchQuery = "",
+                searchResults = null
+            )
+        }
+    }
+
+    fun selectGroupKb(group: GroupEntity) {
+        activeKbGuidFlow.value = group.kbGuid
+        selectedCategoryFlow.value = null
+        activeFilterFlow.value = NoteFilter.All
+        _uiState.update {
+            it.copy(
+                activeKbGuid = group.kbGuid,
+                activeGroupName = group.name,
+                activeGroupReadOnly = group.isReadOnly,
+                selectedCategory = null,
+                activeFilter = NoteFilter.All,
+                searchQuery = "",
+                searchResults = null
+            )
+        }
+        syncAll(full = true)
+    }
+
     fun syncAll(full: Boolean = false) {
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
             runCatching {
+                if (full) {
+                    runCatching { repository.syncGroups() }
+                }
+                val kb = activeKbGuidFlow.value.ifBlank { sessionStore.kbGuid }
                 val scopeCategory = if (full) null else selectedCategoryFlow.value
-                repository.syncFoldersAndNotes(scopeCategory)
+                repository.syncFoldersAndNotes(scopeCategory, kb)
             }.onSuccess { flushedCount ->
                 val count = repository.getCachedNoteCount()
                 val msg = if (flushedCount > 0) "已同步 $flushedCount 篇离线待上传笔记" else null
@@ -474,7 +540,7 @@ class WizViewModel(
             return
         }
         viewModelScope.launch {
-            runCatching { repository.searchNotes(query) }
+            runCatching { repository.searchNotes(query, activeKbGuidFlow.value) }
                 .onSuccess { results -> _uiState.update { it.copy(searchResults = results) } }
                 .onFailure { err -> _uiState.update { it.copy(errorMessage = "搜索失败: ${err.message}") } }
         }
@@ -482,9 +548,13 @@ class WizViewModel(
 
     fun createFolder(parent: String, child: String) {
         if (child.isBlank()) return
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法新建文件夹") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
-            runCatching { repository.createFolder(parent, child) }
+            runCatching { repository.createFolder(parent, child, activeKbGuidFlow.value) }
                 .onSuccess {
                     _uiState.update { it.copy(isSyncing = false, statusMessage = "已创建文件夹: $child") }
                 }
@@ -496,9 +566,13 @@ class WizViewModel(
 
     fun renameFolder(oldCategory: String, newName: String) {
         if (newName.isBlank()) return
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法重命名文件夹") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
-            runCatching { repository.renameFolder(oldCategory, newName) }
+            runCatching { repository.renameFolder(oldCategory, newName, activeKbGuidFlow.value) }
                 .onSuccess {
                     if (selectedCategoryFlow.value == oldCategory) {
                         selectedCategoryFlow.value = null
@@ -518,6 +592,10 @@ class WizViewModel(
     }
 
     fun moveNote(docGuid: String, targetCategory: String) {
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法移动笔记") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching { repository.moveNote(docGuid, targetCategory) }
@@ -599,6 +677,10 @@ class WizViewModel(
     }
 
     fun createNewNote(title: String, category: String, asMarkdown: Boolean) {
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法新建笔记") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             val initialBody = if (asMarkdown) "# ${title.removeSuffix(".md")}\n\n" else "<p></p>"
@@ -607,7 +689,8 @@ class WizViewModel(
                     title = title.ifBlank { "未命名笔记" },
                     category = category.ifBlank { "/My Notes/" },
                     bodyText = initialBody,
-                    asMarkdown = asMarkdown
+                    asMarkdown = asMarkdown,
+                    targetKbGuid = activeKbGuidFlow.value
                 )
             }.onSuccess { outcome ->
                 _uiState.update {
@@ -634,6 +717,10 @@ class WizViewModel(
         forceOverwrite: Boolean = false
     ) {
         val current = _uiState.value.activeNote ?: return
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法保存修改") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null, activeConflict = null) }
             runCatching {
@@ -723,6 +810,10 @@ class WizViewModel(
     }
 
     fun deleteNoteById(docGuid: String, navigateHome: Boolean = false) {
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法删除笔记") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching { repository.deleteNote(docGuid) }
@@ -751,6 +842,10 @@ class WizViewModel(
         onUploaded: (markdownSnippet: String) -> Unit
     ) {
         val current = _uiState.value.activeNote ?: return
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法上传图片") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching {
@@ -765,7 +860,7 @@ class WizViewModel(
         }
     }
 
-    fun noteViewBaseUrl(docGuid: String): String = repository.noteViewBaseUrl(docGuid)
+    fun noteViewBaseUrl(docGuid: String): String = repository.noteViewBaseUrl(docGuid, _uiState.value.activeNote?.kbGuid ?: activeKbGuidFlow.value)
 
     fun navigateTo(route: ScreenRoute) {
         _uiState.update { it.copy(route = route, errorMessage = null, statusMessage = null) }
@@ -803,6 +898,9 @@ class WizViewModel(
             repository.clearLocalCache()
             sessionStore.clearSession(keepServerAndAccount = true)
             httpFactory.invalidate()
+            activeKbGuidFlow.value = ""
+            selectedCategoryFlow.value = null
+            activeFilterFlow.value = NoteFilter.All
             _uiState.update {
                 WizUiState(route = ScreenRoute.LOGIN)
             }
@@ -833,10 +931,22 @@ class WizViewModel(
                     sessionStore.saveOrUpdateCurrentAccount()
                 }
             }.onSuccess {
+                val personalKb = sessionStore.kbGuid
+                activeKbGuidFlow.value = personalKb
+                selectedCategoryFlow.value = null
+                activeFilterFlow.value = NoteFilter.All
                 _uiState.update {
                     it.copy(
                         isLoading = false,
                         route = ScreenRoute.HOME,
+                        activeKbGuid = personalKb,
+                        activeGroupName = null,
+                        activeGroupReadOnly = false,
+                        selectedCategory = null,
+                        activeFilter = NoteFilter.All,
+                        searchQuery = "",
+                        searchResults = null,
+                        activeNote = null,
                         statusMessage = "已切换到账号：${account.label}"
                     )
                 }
