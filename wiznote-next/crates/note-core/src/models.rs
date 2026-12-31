@@ -35,6 +35,8 @@ pub struct LoginRequest {
     /// Optional SHA-256 certificate fingerprint or custom CA PEM for self-signed wizserver.
     pub tls_ca_pem: Option<String>,
     pub tls_allow_fingerprint: Option<String>,
+    #[serde(default)]
+    pub trust_self_signed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

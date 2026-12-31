@@ -1,8 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::db::LocalStore;
 use crate::error::{CoreError, CoreResult};
-use crate::models::{NoteFormat, SearchHit, ServerCapabilities, SyncReport};
+use crate::models::{LoginRequest, NoteFormat, SearchHit, ServerCapabilities, Session, SyncReport};
 use crate::sync::SyncAdapter;
 
 /// Coarse-grained API boundary exposed to both Tauri 2 IPC (desktop) and
@@ -11,6 +11,7 @@ use crate::sync::SyncAdapter;
 pub struct NoteCoreFacade {
     store: Mutex<LocalStore>,
     adapter: Arc<dyn SyncAdapter>,
+    session: RwLock<Option<Session>>,
 }
 
 impl NoteCoreFacade {
@@ -18,7 +19,14 @@ impl NoteCoreFacade {
         Self {
             store: Mutex::new(store),
             adapter,
+            session: RwLock::new(None),
         }
+    }
+
+    pub async fn login(&self, req: LoginRequest) -> CoreResult<Session> {
+        let session = self.adapter.login(req).await?;
+        *self.session.write().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
+        Ok(session)
     }
 
     pub fn capabilities(&self) -> ServerCapabilities {

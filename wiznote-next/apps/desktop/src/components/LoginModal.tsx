@@ -18,6 +18,7 @@ export function LoginModal({
   const [showTls, setShowTls] = useState(false);
   const [tlsCaPem, setTlsCaPem] = useState("");
   const [tlsFingerprint, setTlsFingerprint] = useState("");
+  const [trustSelfSigned, setTrustSelfSigned] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -36,9 +37,16 @@ export function LoginModal({
         password,
         tlsCaPem: tlsCaPem.trim() || undefined,
         tlsFingerprint: tlsFingerprint.trim() || undefined,
+        trustSelfSigned,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "登录失败");
+      setError(
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "登录失败"
+      );
     } finally {
       setSubmitting(false);
     }
@@ -91,6 +99,14 @@ export function LoginModal({
 
           {showTls && (
             <div className="tls-panel">
+              <label style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={trustSelfSigned}
+                  onChange={(e) => setTrustSelfSigned(e.target.checked)}
+                />
+                <span>信任自签名 HTTPS 证书（仅用于私有服务器）</span>
+              </label>
               <label>
                 <span>自定义 CA 证书（PEM）</span>
                 <textarea

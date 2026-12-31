@@ -3,12 +3,56 @@
 use note_core::adapters::wizserver::WizServerAdapter;
 use note_core::db::LocalStore;
 use note_core::facade::NoteCoreFacade;
-use note_core::models::{NoteFormat, SearchHit, ServerCapabilities, SyncReport};
+use note_core::models::{LoginRequest, NoteFormat, SearchHit, ServerCapabilities, SyncReport};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::State;
 
 struct AppState {
     core: NoteCoreFacade,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginPayload {
+    server_url: String,
+    user_id: String,
+    password: String,
+    tls_ca_pem: Option<String>,
+    tls_fingerprint: Option<String>,
+    #[serde(default)]
+    trust_self_signed: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionInfo {
+    account_id: String,
+    server_url: String,
+    user_id: String,
+    is_offline_demo: bool,
+}
+
+#[tauri::command]
+async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionInfo, String> {
+    let session = state
+        .core
+        .login(LoginRequest {
+            server_url: req.server_url,
+            user_id: req.user_id,
+            password: req.password,
+            tls_ca_pem: req.tls_ca_pem,
+            tls_allow_fingerprint: req.tls_fingerprint,
+            trust_self_signed: req.trust_self_signed,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(SessionInfo {
+        account_id: session.account_id,
+        server_url: session.server_url,
+        user_id: session.user_id,
+        is_offline_demo: false,
+    })
 }
 
 #[tauri::command]
@@ -57,6 +101,7 @@ fn main() {
     tauri::Builder::default()
         .manage(state)
         .invoke_handler(tauri::generate_handler![
+            login,
             get_capabilities,
             search_notes,
             check_note_writable,

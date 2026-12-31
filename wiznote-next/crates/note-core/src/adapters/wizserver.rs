@@ -24,15 +24,18 @@ pub struct WizServerAdapter {
 impl WizServerAdapter {
     pub fn new(tls_ca_pem: Option<&str>) -> CoreResult<Self> {
         Ok(Self {
-            client: RwLock::new(Self::build_client(tls_ca_pem)?),
+            client: RwLock::new(Self::build_client(tls_ca_pem, false)?),
         })
     }
 
-    fn build_client(tls_ca_pem: Option<&str>) -> CoreResult<Client> {
+    fn build_client(tls_ca_pem: Option<&str>, trust_self_signed: bool) -> CoreResult<Client> {
         let mut builder = Client::builder().use_rustls_tls();
         if let Some(pem) = tls_ca_pem {
             let cert = Certificate::from_pem(pem.as_bytes())?;
             builder = builder.add_root_certificate(cert);
+        }
+        if trust_self_signed {
+            builder = builder.danger_accept_invalid_certs(true);
         }
         Ok(builder.build()?)
     }
@@ -70,9 +73,11 @@ impl WizServerAdapter {
 impl SyncAdapter for WizServerAdapter {
     async fn login(&self, req: LoginRequest) -> CoreResult<Session> {
         let base = Self::normalize_base(&req.server_url);
-        let custom_client = match req.tls_ca_pem.as_deref() {
-            Some(pem) if !pem.trim().is_empty() => Some(Self::build_client(Some(pem))?),
-            _ => None,
+        let ca_pem = req.tls_ca_pem.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let custom_client = if ca_pem.is_some() || req.trust_self_signed {
+            Some(Self::build_client(ca_pem, req.trust_self_signed)?)
+        } else {
+            None
         };
         let client = custom_client.clone().unwrap_or_else(|| self.current_client());
 

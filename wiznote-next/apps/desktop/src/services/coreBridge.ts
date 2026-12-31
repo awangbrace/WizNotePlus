@@ -50,6 +50,7 @@ export interface LoginPayload {
   password: string;
   tlsCaPem?: string;
   tlsFingerprint?: string;
+  trustSelfSigned?: boolean;
 }
 
 export interface SessionInfo {
