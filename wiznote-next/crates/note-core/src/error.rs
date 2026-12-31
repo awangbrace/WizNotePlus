@@ -16,6 +16,8 @@ pub enum CoreError {
     LegacyHtmlReadOnly(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("server error ({code}): {message}")]
+    Server { code: i64, message: String },
     #[error("auth error: {0}")]
     Auth(String),
     #[error("not implemented: {0}")]

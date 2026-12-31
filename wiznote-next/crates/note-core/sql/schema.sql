@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS notes (
 CREATE INDEX IF NOT EXISTS idx_notes_kb_folder_deleted
     ON notes (kb_id, folder_path, is_deleted, updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS note_bodies (
+    kb_id       TEXT NOT NULL,
+    note_id     TEXT NOT NULL,
+    body        TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (kb_id, note_id),
+    FOREIGN KEY (kb_id, note_id) REFERENCES notes (kb_id, note_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS note_tags (
     kb_id       TEXT NOT NULL,
     note_id     TEXT NOT NULL,

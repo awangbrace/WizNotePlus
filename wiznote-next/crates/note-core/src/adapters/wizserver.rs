@@ -49,6 +49,68 @@ impl WizServerAdapter {
         !is_kb_owner && user_group >= 1000
     }
 
+    /// Parses `isKbOwner` from wizserver JSON where it may be `"1"`, `"true"`, `"0"`, or boolean.
+    pub fn parse_is_kb_owner(value: Option<&serde_json::Value>) -> bool {
+        match value {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+            Some(serde_json::Value::String(s)) => {
+                let lower = s.trim().to_ascii_lowercase();
+                lower == "1" || lower == "true"
+            }
+            _ => false,
+        }
+    }
+
+    pub fn normalize_category(path: &str) -> String {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "/" {
+            return "/".to_string();
+        }
+        let with_leading = if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        if with_leading.ends_with('/') {
+            with_leading
+        } else {
+            format!("{with_leading}/")
+        }
+    }
+
+    /// Extracts bare filenames referenced under `index_files/` for `wizserver` save payloads.
+    pub fn extract_index_files_resources(text: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let needle = "index_files/";
+        let mut rest = text;
+        while let Some(idx) = rest.find(needle) {
+            let after = &rest[idx + needle.len()..];
+            let end = after
+                .find(|c: char| matches!(c, ')' | '"' | '\'' | ' ' | '\n' | '\r' | '\t' | '?' | '#' | '>'))
+                .unwrap_or(after.len());
+            let name = after[..end].trim();
+            if !name.is_empty() && !name.contains('/') && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+            rest = &after[end..];
+        }
+        names
+    }
+
+    fn ensure_wiz_ok(resp: &serde_json::Value, context: &str) -> CoreResult<()> {
+        let code = resp.get("returnCode").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if code != 200 {
+            let msg = resp
+                .get("returnMessage")
+                .and_then(|v| v.as_str())
+                .unwrap_or(context)
+                .to_string();
+            return Err(CoreError::Server { code, message: msg });
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn group_list_url(server_url: &str) -> String {
         format!(
@@ -176,10 +238,7 @@ impl SyncAdapter for WizServerAdapter {
                     .get("userGroup")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(1000) as i32;
-                let is_owner = item
-                    .get("isKbOwner")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let is_owner = Self::parse_is_kb_owner(item.get("isKbOwner"));
                 kbs.push(RemoteKb {
                     kb_id: kb_id.to_string(),
                     kind: KbKind::Group,
@@ -277,22 +336,28 @@ impl SyncAdapter for WizServerAdapter {
             }
         }
 
-        // 3. Notes (incremental by version cursor)
-        let notes_url = format!(
-            "{kb_base}/ks/note/list/category/{}?category=/&withAbstract=false&start=0&count=100&version={note_cursor}",
-            kb.kb_id
-        );
-        let notes_resp: serde_json::Value = self
-            .current_client()
-            .get(&notes_url)
-            .header("X-Wiz-Token", &session.token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        // 3. Notes (incremental by version cursor, paginated)
+        let page_size: usize = 100;
+        let max_pages: usize = 50;
         let mut max_note_ver = note_cursor;
-        if let Some(arr) = notes_resp.get("result").and_then(|v| v.as_array()) {
+        for page in 0..max_pages {
+            let start = page * page_size;
+            let notes_url = format!(
+                "{kb_base}/ks/note/list/category/{}?category=/&withAbstract=false&start={start}&count={page_size}&version={note_cursor}",
+                kb.kb_id
+            );
+            let notes_resp: serde_json::Value = self
+                .current_client()
+                .get(&notes_url)
+                .header("X-Wiz-Token", &session.token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let Some(arr) = notes_resp.get("result").and_then(|v| v.as_array()) else {
+                break;
+            };
             for item in arr {
                 let Some(note_id) = item.get("docGuid").and_then(|v| v.as_str()) else {
                     continue;
@@ -321,11 +386,9 @@ impl SyncAdapter for WizServerAdapter {
                     kb_id: kb.kb_id.clone(),
                     note_id: note_id.to_string(),
                     account_id: session.account_id.clone(),
-                    folder_path: item
-                        .get("category")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("/")
-                        .to_string(),
+                    folder_path: Self::normalize_category(
+                        item.get("category").and_then(|v| v.as_str()).unwrap_or("/"),
+                    ),
                     title: title.to_string(),
                     format,
                     remote_version: ver.max(0) as u64,
@@ -338,27 +401,34 @@ impl SyncAdapter for WizServerAdapter {
                     tag_ids,
                 });
             }
+            if arr.len() < page_size {
+                break;
+            }
         }
         batch
             .next_cursors
             .insert("note".to_string(), max_note_ver.to_string());
 
-        // 4. Deleted notes stream
-        let del_url = format!(
-            "{kb_base}/ks/deleted/list/{}?start=0&count=100&version={deleted_cursor}",
-            kb.kb_id
-        );
-        let del_resp: serde_json::Value = self
-            .current_client()
-            .get(&del_url)
-            .header("X-Wiz-Token", &session.token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        // 4. Deleted notes stream (paginated)
         let mut max_del_ver = deleted_cursor;
-        if let Some(arr) = del_resp.get("result").and_then(|v| v.as_array()) {
+        for page in 0..max_pages {
+            let start = page * page_size;
+            let del_url = format!(
+                "{kb_base}/ks/deleted/list/{}?start={start}&count={page_size}&version={deleted_cursor}",
+                kb.kb_id
+            );
+            let del_resp: serde_json::Value = self
+                .current_client()
+                .get(&del_url)
+                .header("X-Wiz-Token", &session.token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let Some(arr) = del_resp.get("result").and_then(|v| v.as_array()) else {
+                break;
+            };
             for item in arr {
                 let ver = item.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
                 if ver > max_del_ver {
@@ -368,6 +438,9 @@ impl SyncAdapter for WizServerAdapter {
                     batch.deleted_note_ids.push(id.to_string());
                 }
             }
+            if arr.len() < page_size {
+                break;
+            }
         }
         batch
             .next_cursors
@@ -375,24 +448,59 @@ impl SyncAdapter for WizServerAdapter {
         Ok(batch)
     }
 
-    async fn create_folder(&self, _session: &Session, kb: &RemoteKb, _path: &str) -> CoreResult<()> {
+    async fn create_folder(&self, session: &Session, kb: &RemoteKb, path: &str) -> CoreResult<()> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::create_folder"))
+        let clean = path.trim_matches('/');
+        let (parent, child) = match clean.rsplit_once('/') {
+            Some((p, c)) => (Self::normalize_category(p), c.to_string()),
+            None => ("/".to_string(), clean.to_string()),
+        };
+        if child.is_empty() {
+            return Ok(());
+        }
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/category/create/{}", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .post(&url)
+            .header("X-Wiz-Token", &session.token)
+            .json(&serde_json::json!({ "parent": parent, "child": child }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "create_folder failed")
     }
 
     async fn rename_folder(
         &self,
-        _session: &Session,
+        session: &Session,
         kb: &RemoteKb,
-        _old_path: &str,
-        _new_path: &str,
+        old_path: &str,
+        new_path: &str,
     ) -> CoreResult<()> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::rename_folder"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/category/rename/{}", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .post(&url)
+            .header("X-Wiz-Token", &session.token)
+            .json(&serde_json::json!({
+                "oldCategory": Self::normalize_category(old_path),
+                "newCategory": Self::normalize_category(new_path),
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "rename_folder failed")
     }
 
     async fn delete_folder(&self, _session: &Session, kb: &RemoteKb, _path: &str) -> CoreResult<()> {
@@ -418,19 +526,72 @@ impl SyncAdapter for WizServerAdapter {
 
     async fn fetch_note(
         &self,
-        _session: &Session,
-        _kb: &RemoteKb,
-        _note_id: &str,
+        session: &Session,
+        kb: &RemoteKb,
+        note_id: &str,
     ) -> CoreResult<RemoteNoteBody> {
-        Err(CoreError::Unimplemented("WizServerAdapter::fetch_note"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!(
+            "{kb_base}/ks/note/download/{}/{note_id}?downloadInfo=1&downloadData=1",
+            kb.kb_id
+        );
+        let resp: serde_json::Value = self
+            .current_client()
+            .get(&url)
+            .header("X-Wiz-Token", &session.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "fetch_note failed")?;
+        let info = resp.get("info").cloned().unwrap_or(serde_json::Value::Null);
+        let title = info
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let format = if title.to_lowercase().ends_with(".md") {
+            NoteFormat::Md
+        } else {
+            NoteFormat::HtmlLegacy
+        };
+        let html = resp
+            .get("html")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tag_ids = info
+            .get("tags")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                s.split('*')
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(RemoteNoteBody {
+            kb_id: kb.kb_id.clone(),
+            note_id: note_id.to_string(),
+            title,
+            folder_path: Self::normalize_category(
+                info.get("category").and_then(|v| v.as_str()).unwrap_or("/"),
+            ),
+            format,
+            body: html,
+            remote_version: info.get("version").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
+            tag_ids,
+            updated_at: info.get("modified").and_then(|v| v.as_i64()).unwrap_or(0),
+        })
     }
 
     async fn upsert_note(
         &self,
-        _session: &Session,
+        session: &Session,
         kb: &RemoteKb,
         note: &LocalNoteUpload,
-        _base_version: Option<u64>,
+        base_version: Option<u64>,
         _idempotency_key: &str,
     ) -> CoreResult<UpsertResult> {
         if kb.is_read_only {
@@ -439,20 +600,96 @@ impl SyncAdapter for WizServerAdapter {
         if note.format == NoteFormat::HtmlLegacy {
             return Err(CoreError::LegacyHtmlReadOnly(note.note_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::upsert_note"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let category = Self::normalize_category(&note.folder_path);
+        let resources = Self::extract_index_files_resources(&note.body);
+        let title = if note.title.to_lowercase().ends_with(".md") {
+            note.title.clone()
+        } else {
+            format!("{}.md", note.title.trim())
+        };
+        let html = format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><pre>{}</pre></body></html>",
+            title.replace('<', "&lt;").replace('>', "&gt;"),
+            note.body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        );
+        let payload = serde_json::json!({
+            "kbGuid": kb.kb_id,
+            "docGuid": note.note_id,
+            "title": title,
+            "category": category,
+            "html": html,
+            "resources": resources,
+        });
+
+        let (resp, doc_id) = if base_version.is_some() {
+            let url = format!("{kb_base}/ks/note/save/{}/{}", kb.kb_id, note.note_id);
+            let r: serde_json::Value = self
+                .current_client()
+                .put(&url)
+                .header("X-Wiz-Token", &session.token)
+                .json(&payload)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            (r, note.note_id.clone())
+        } else {
+            let url = format!("{kb_base}/ks/note/create/{}", kb.kb_id);
+            let r: serde_json::Value = self
+                .current_client()
+                .post(&url)
+                .header("X-Wiz-Token", &session.token)
+                .json(&payload)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let id = r
+                .get("result")
+                .and_then(|v| v.get("docGuid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&note.note_id)
+                .to_string();
+            (r, id)
+        };
+        Self::ensure_wiz_ok(&resp, "upsert_note failed")?;
+        let remote_version = resp
+            .get("result")
+            .and_then(|v| v.get("version"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(base_version.unwrap_or(0) as i64 + 1)
+            .max(1) as u64;
+        Ok(UpsertResult::Ok {
+            note_id: doc_id,
+            remote_version,
+        })
     }
 
     async fn delete_note(
         &self,
-        _session: &Session,
+        session: &Session,
         kb: &RemoteKb,
-        _note_id: &str,
+        note_id: &str,
         _base_version: Option<u64>,
     ) -> CoreResult<()> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::delete_note"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/note/delete/{}/{note_id}/", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .delete(&url)
+            .header("X-Wiz-Token", &session.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "delete_note failed")
     }
 
     async fn restore_note(&self, _session: &Session, kb: &RemoteKb, _note_id: &str) -> CoreResult<()> {

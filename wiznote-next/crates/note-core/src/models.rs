@@ -193,3 +193,60 @@ pub struct SyncReport {
     pub deleted_applied: usize,
     pub ops_flushed: usize,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteRecord {
+    pub kb_id: String,
+    pub note_id: String,
+    pub account_id: String,
+    pub folder_path: String,
+    pub title: String,
+    pub format: NoteFormat,
+    pub body: String,
+    pub remote_version: u64,
+    pub local_rev: u64,
+    pub dirty: bool,
+    pub conflict_of: Option<String>,
+    pub is_pinned: bool,
+    pub is_deleted: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_opened_at: Option<i64>,
+    pub tag_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveNoteInput {
+    pub kb_id: String,
+    pub note_id: Option<String>,
+    pub folder_path: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub tag_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOpRecord {
+    pub op_id: String,
+    pub idempotency_key: String,
+    pub account_id: String,
+    pub kb_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub op_type: String,
+    pub payload_json: String,
+    pub retry_count: i64,
+    pub next_retry_at: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlushReport {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub conflicts: usize,
+    pub skipped: usize,
+}
+

@@ -1,11 +1,48 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::CoreResult;
-use crate::models::{NoteFormat, NoteSummary, RemoteKb, SearchHit};
+use crate::models::{
+    Folder, KbKind, NoteFormat, NoteRecord, NoteSummary, PendingOpRecord, RemoteKb, SearchHit, Tag,
+};
 
 pub const SCHEMA_SQL: &str = include_str!("../sql/schema.sql");
+
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn escape_fts5_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_to_str(fmt: NoteFormat) -> &'static str {
+    match fmt {
+        NoteFormat::Md => "md",
+        NoteFormat::HtmlLegacy => "html_legacy",
+    }
+}
+
+fn str_to_format(s: &str) -> NoteFormat {
+    match s {
+        "html_legacy" => NoteFormat::HtmlLegacy,
+        _ => NoteFormat::Md,
+    }
+}
 
 pub struct LocalStore {
     conn: Connection,
@@ -26,13 +63,15 @@ impl LocalStore {
 
     pub fn upsert_kb(&self, account_id: &str, kb: &RemoteKb) -> CoreResult<()> {
         let kind = match kb.kind {
-            crate::models::KbKind::Personal => "personal",
-            crate::models::KbKind::Group => "group",
+            KbKind::Personal => "personal",
+            KbKind::Group => "group",
         };
         self.conn.execute(
             "INSERT INTO knowledge_bases (kb_id, account_id, kind, name, server_url, role_level, is_read_only)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(kb_id) DO UPDATE SET
+               account_id = excluded.account_id,
+               kind = excluded.kind,
                name = excluded.name,
                server_url = excluded.server_url,
                role_level = excluded.role_level,
@@ -46,6 +85,80 @@ impl LocalStore {
                 kb.role_level,
                 if kb.is_read_only { 1 } else { 0 }
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kb(&self, kb_id: &str) -> CoreResult<Option<RemoteKb>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT kb_id, kind, name, server_url, role_level, is_read_only
+                 FROM knowledge_bases WHERE kb_id = ?1",
+                params![kb_id],
+                |r| {
+                    let kind_str: String = r.get(1)?;
+                    Ok(RemoteKb {
+                        kb_id: r.get(0)?,
+                        kind: if kind_str == "group" {
+                            KbKind::Group
+                        } else {
+                            KbKind::Personal
+                        },
+                        name: r.get(2)?,
+                        server_url: r.get(3)?,
+                        role_level: r.get(4)?,
+                        is_read_only: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_kbs(&self, account_id: Option<&str>) -> CoreResult<Vec<RemoteKb>> {
+        let map_row = |r: &rusqlite::Row<'_>| {
+            let kind_str: String = r.get(1)?;
+            Ok(RemoteKb {
+                kb_id: r.get(0)?,
+                kind: if kind_str == "group" {
+                    KbKind::Group
+                } else {
+                    KbKind::Personal
+                },
+                name: r.get(2)?,
+                server_url: r.get(3)?,
+                role_level: r.get(4)?,
+                is_read_only: r.get::<_, i64>(5)? != 0,
+            })
+        };
+        if let Some(acc) = account_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT kb_id, kind, name, server_url, role_level, is_read_only
+                 FROM knowledge_bases WHERE account_id = ?1
+                 ORDER BY CASE kind WHEN 'personal' THEN 0 ELSE 1 END, name ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![acc], map_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT kb_id, kind, name, server_url, role_level, is_read_only
+                 FROM knowledge_bases
+                 ORDER BY CASE kind WHEN 'personal' THEN 0 ELSE 1 END, name ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        }
+    }
+
+    pub fn set_kb_synced_at(&self, kb_id: &str, now_ms: i64) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE knowledge_bases SET last_synced_at = ?2 WHERE kb_id = ?1",
+            params![kb_id, now_ms],
         )?;
         Ok(())
     }
@@ -84,19 +197,143 @@ impl LocalStore {
     }
 
     pub fn is_kb_read_only(&self, kb_id: &str) -> CoreResult<bool> {
-        let flag: i64 = self.conn.query_row(
-            "SELECT is_read_only FROM knowledge_bases WHERE kb_id = ?1",
-            params![kb_id],
-            |r| r.get(0),
+        let flag: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT is_read_only FROM knowledge_bases WHERE kb_id = ?1",
+                params![kb_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(flag.unwrap_or(0) != 0)
+    }
+
+    pub fn upsert_folder(&self, folder: &Folder) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO folders (kb_id, path, account_id, name, parent_path, updated_at, is_deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(kb_id, path) DO UPDATE SET
+               name = excluded.name,
+               parent_path = excluded.parent_path,
+               updated_at = excluded.updated_at,
+               is_deleted = excluded.is_deleted",
+            params![
+                folder.kb_id,
+                folder.path,
+                folder.account_id,
+                folder.name,
+                folder.parent_path,
+                folder.updated_at,
+                if folder.is_deleted { 1 } else { 0 }
+            ],
         )?;
-        Ok(flag != 0)
+        Ok(())
+    }
+
+    pub fn list_folders(&self, kb_id: &str) -> CoreResult<Vec<Folder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kb_id, path, account_id, name, parent_path, updated_at, is_deleted
+             FROM folders WHERE kb_id = ?1 AND is_deleted = 0 ORDER BY path ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![kb_id], |r| {
+                Ok(Folder {
+                    kb_id: r.get(0)?,
+                    path: r.get(1)?,
+                    account_id: r.get(2)?,
+                    name: r.get(3)?,
+                    parent_path: r.get(4)?,
+                    updated_at: r.get(5)?,
+                    is_deleted: r.get::<_, i64>(6)? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_tag(&self, tag: &Tag) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO tags (kb_id, tag_id, account_id, name, parent_tag_id, version, is_deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(kb_id, tag_id) DO UPDATE SET
+               name = excluded.name,
+               parent_tag_id = excluded.parent_tag_id,
+               version = excluded.version,
+               is_deleted = excluded.is_deleted",
+            params![
+                tag.kb_id,
+                tag.tag_id,
+                tag.account_id,
+                tag.name,
+                tag.parent_tag_id,
+                tag.version,
+                if tag.is_deleted { 1 } else { 0 }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tags(&self, kb_id: &str) -> CoreResult<Vec<Tag>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kb_id, tag_id, account_id, name, parent_tag_id, version, is_deleted
+             FROM tags WHERE kb_id = ?1 AND is_deleted = 0 ORDER BY name ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![kb_id], |r| {
+                Ok(Tag {
+                    kb_id: r.get(0)?,
+                    tag_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    name: r.get(3)?,
+                    parent_tag_id: r.get(4)?,
+                    version: r.get(5)?,
+                    is_deleted: r.get::<_, i64>(6)? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_note_tags(&self, kb_id: &str, note_id: &str, tag_ids: &[String]) -> CoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM note_tags WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id],
+        )?;
+        for tag_id in tag_ids {
+            if tag_id.is_empty() {
+                continue;
+            }
+            // Only insert if the tag row exists in this KB to satisfy FK constraint.
+            let exists: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM tags WHERE kb_id = ?1 AND tag_id = ?2",
+                    params![kb_id, tag_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO note_tags (kb_id, note_id, tag_id) VALUES (?1, ?2, ?3)",
+                    params![kb_id, note_id, tag_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_note_tags(&self, kb_id: &str, note_id: &str) -> CoreResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag_id FROM note_tags WHERE kb_id = ?1 AND note_id = ?2 ORDER BY tag_id")?;
+        let rows = stmt
+            .query_map(params![kb_id, note_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn upsert_note_summary(&self, note: &NoteSummary, content_hash: &str) -> CoreResult<()> {
-        let fmt = match note.format {
-            NoteFormat::Md => "md",
-            NoteFormat::HtmlLegacy => "html_legacy",
-        };
+        let fmt = format_to_str(note.format);
         self.conn.execute(
             "INSERT INTO notes (
                 kb_id, note_id, account_id, folder_path, title, format,
@@ -130,6 +367,304 @@ impl LocalStore {
                 note.updated_at
             ],
         )?;
+        self.set_note_tags(&note.kb_id, &note.note_id, &note.tag_ids)?;
+        Ok(())
+    }
+
+    pub fn upsert_note_body(&self, kb_id: &str, note_id: &str, body: &str, updated_at: i64) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO note_bodies (kb_id, note_id, body, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kb_id, note_id) DO UPDATE SET
+               body = excluded.body,
+               updated_at = excluded.updated_at",
+            params![kb_id, note_id, body, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_local_note(&self, note: &NoteRecord) -> CoreResult<()> {
+        let fmt = format_to_str(note.format);
+        let hash = sha256_hex(&note.body);
+        self.conn.execute(
+            "INSERT INTO notes (
+                kb_id, note_id, account_id, folder_path, title, format,
+                remote_version, local_rev, content_hash, dirty, conflict_of,
+                is_pinned, is_deleted, created_at, updated_at, last_opened_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(kb_id, note_id) DO UPDATE SET
+               folder_path = excluded.folder_path,
+               title = excluded.title,
+               format = excluded.format,
+               remote_version = excluded.remote_version,
+               local_rev = excluded.local_rev,
+               content_hash = excluded.content_hash,
+               dirty = excluded.dirty,
+               conflict_of = excluded.conflict_of,
+               is_pinned = excluded.is_pinned,
+               is_deleted = excluded.is_deleted,
+               updated_at = excluded.updated_at,
+               last_opened_at = COALESCE(excluded.last_opened_at, notes.last_opened_at)",
+            params![
+                note.kb_id,
+                note.note_id,
+                note.account_id,
+                note.folder_path,
+                note.title,
+                fmt,
+                note.remote_version as i64,
+                note.local_rev as i64,
+                hash,
+                if note.dirty { 1 } else { 0 },
+                note.conflict_of,
+                if note.is_pinned { 1 } else { 0 },
+                if note.is_deleted { 1 } else { 0 },
+                note.created_at,
+                note.updated_at,
+                note.last_opened_at
+            ],
+        )?;
+        self.upsert_note_body(&note.kb_id, &note.note_id, &note.body, note.updated_at)?;
+        self.set_note_tags(&note.kb_id, &note.note_id, &note.tag_ids)?;
+        self.index_note_fts(
+            &note.kb_id,
+            &note.note_id,
+            &note.title,
+            &note.body,
+            &note.folder_path,
+            &note.tag_ids.join(" "),
+        )?;
+        Ok(())
+    }
+
+    pub fn get_note_record(&self, kb_id: &str, note_id: &str) -> CoreResult<Option<NoteRecord>> {
+        let mut record = self
+            .conn
+            .query_row(
+                "SELECT n.kb_id, n.note_id, n.account_id, n.folder_path, n.title, n.format,
+                        COALESCE(b.body, ''), n.remote_version, n.local_rev, n.dirty,
+                        n.conflict_of, n.is_pinned, n.is_deleted, n.created_at, n.updated_at,
+                        n.last_opened_at
+                 FROM notes n
+                 LEFT JOIN note_bodies b ON b.kb_id = n.kb_id AND b.note_id = n.note_id
+                 WHERE n.kb_id = ?1 AND n.note_id = ?2",
+                params![kb_id, note_id],
+                |r| {
+                    Ok(NoteRecord {
+                        kb_id: r.get(0)?,
+                        note_id: r.get(1)?,
+                        account_id: r.get(2)?,
+                        folder_path: r.get(3)?,
+                        title: r.get(4)?,
+                        format: str_to_format(&r.get::<_, String>(5)?),
+                        body: r.get(6)?,
+                        remote_version: r.get::<_, i64>(7)?.max(0) as u64,
+                        local_rev: r.get::<_, i64>(8)?.max(1) as u64,
+                        dirty: r.get::<_, i64>(9)? != 0,
+                        conflict_of: r.get(10)?,
+                        is_pinned: r.get::<_, i64>(11)? != 0,
+                        is_deleted: r.get::<_, i64>(12)? != 0,
+                        created_at: r.get(13)?,
+                        updated_at: r.get(14)?,
+                        last_opened_at: r.get(15)?,
+                        tag_ids: Vec::new(),
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref mut rec) = record {
+            rec.tag_ids = self.get_note_tags(&rec.kb_id, &rec.note_id)?;
+        }
+        Ok(record)
+    }
+
+    pub fn list_note_records(&self, kb_id: &str, include_deleted: bool) -> CoreResult<Vec<NoteRecord>> {
+        let sql = if include_deleted {
+            "SELECT n.kb_id, n.note_id, n.account_id, n.folder_path, n.title, n.format,
+                    COALESCE(b.body, ''), n.remote_version, n.local_rev, n.dirty,
+                    n.conflict_of, n.is_pinned, n.is_deleted, n.created_at, n.updated_at,
+                    n.last_opened_at
+             FROM notes n
+             LEFT JOIN note_bodies b ON b.kb_id = n.kb_id AND b.note_id = n.note_id
+             WHERE n.kb_id = ?1
+             ORDER BY n.is_pinned DESC, n.updated_at DESC"
+        } else {
+            "SELECT n.kb_id, n.note_id, n.account_id, n.folder_path, n.title, n.format,
+                    COALESCE(b.body, ''), n.remote_version, n.local_rev, n.dirty,
+                    n.conflict_of, n.is_pinned, n.is_deleted, n.created_at, n.updated_at,
+                    n.last_opened_at
+             FROM notes n
+             LEFT JOIN note_bodies b ON b.kb_id = n.kb_id AND b.note_id = n.note_id
+             WHERE n.kb_id = ?1 AND n.is_deleted = 0
+             ORDER BY n.is_pinned DESC, n.updated_at DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut items: Vec<NoteRecord> = stmt
+            .query_map(params![kb_id], |r| {
+                Ok(NoteRecord {
+                    kb_id: r.get(0)?,
+                    note_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    folder_path: r.get(3)?,
+                    title: r.get(4)?,
+                    format: str_to_format(&r.get::<_, String>(5)?),
+                    body: r.get(6)?,
+                    remote_version: r.get::<_, i64>(7)?.max(0) as u64,
+                    local_rev: r.get::<_, i64>(8)?.max(1) as u64,
+                    dirty: r.get::<_, i64>(9)? != 0,
+                    conflict_of: r.get(10)?,
+                    is_pinned: r.get::<_, i64>(11)? != 0,
+                    is_deleted: r.get::<_, i64>(12)? != 0,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
+                    last_opened_at: r.get(15)?,
+                    tag_ids: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for rec in &mut items {
+            rec.tag_ids = self.get_note_tags(&rec.kb_id, &rec.note_id)?;
+        }
+        Ok(items)
+    }
+
+    pub fn mark_note_deleted(&self, kb_id: &str, note_id: &str, deleted: bool, now_ms: i64, dirty: bool) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE notes SET is_deleted = ?3, dirty = ?4, updated_at = ?5 WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id, if deleted { 1 } else { 0 }, if dirty { 1 } else { 0 }, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_note_opened(&self, kb_id: &str, note_id: &str, now_ms: i64) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE notes SET last_opened_at = ?3 WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_note_synced(&self, kb_id: &str, note_id: &str, remote_version: u64) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE notes SET dirty = 0, remote_version = ?3 WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id, remote_version as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn enqueue_pending_op(
+        &self,
+        op_id: &str,
+        idempotency_key: &str,
+        account_id: &str,
+        kb_id: &str,
+        entity_type: &str,
+        entity_id: &str,
+        op_type: &str,
+        payload_json: &str,
+        now_ms: i64,
+    ) -> CoreResult<bool> {
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO pending_ops (
+                op_id, idempotency_key, account_id, kb_id,
+                entity_type, entity_id, op_type, payload_json,
+                retry_count, next_retry_at, last_error, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, NULL, ?9)",
+            params![
+                op_id,
+                idempotency_key,
+                account_id,
+                kb_id,
+                entity_type,
+                entity_id,
+                op_type,
+                payload_json,
+                now_ms
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_pending_ops(&self, kb_id: Option<&str>) -> CoreResult<Vec<PendingOpRecord>> {
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(PendingOpRecord {
+                op_id: r.get(0)?,
+                idempotency_key: r.get(1)?,
+                account_id: r.get(2)?,
+                kb_id: r.get(3)?,
+                entity_type: r.get(4)?,
+                entity_id: r.get(5)?,
+                op_type: r.get(6)?,
+                payload_json: r.get(7)?,
+                retry_count: r.get(8)?,
+                next_retry_at: r.get(9)?,
+                last_error: r.get(10)?,
+                created_at: r.get(11)?,
+            })
+        };
+        if let Some(kb) = kb_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
+                        op_type, payload_json, retry_count, next_retry_at, last_error, created_at
+                 FROM pending_ops WHERE kb_id = ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![kb], map_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
+                        op_type, payload_json, retry_count, next_retry_at, last_error, created_at
+                 FROM pending_ops ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        }
+    }
+
+    pub fn list_ready_pending_ops(&self, now_ms: i64) -> CoreResult<Vec<PendingOpRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
+                    op_type, payload_json, retry_count, next_retry_at, last_error, created_at
+             FROM pending_ops WHERE next_retry_at <= ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![now_ms], |r| {
+                Ok(PendingOpRecord {
+                    op_id: r.get(0)?,
+                    idempotency_key: r.get(1)?,
+                    account_id: r.get(2)?,
+                    kb_id: r.get(3)?,
+                    entity_type: r.get(4)?,
+                    entity_id: r.get(5)?,
+                    op_type: r.get(6)?,
+                    payload_json: r.get(7)?,
+                    retry_count: r.get(8)?,
+                    next_retry_at: r.get(9)?,
+                    last_error: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_op_failed(&self, op_id: &str, err: &str, next_retry_at: i64) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE pending_ops
+             SET retry_count = retry_count + 1, next_retry_at = ?2, last_error = ?3
+             WHERE op_id = ?1",
+            params![op_id, next_retry_at, err],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_pending_op(&self, op_id: &str) -> CoreResult<()> {
+        self.conn
+            .execute("DELETE FROM pending_ops WHERE op_id = ?1", params![op_id])?;
         Ok(())
     }
 
@@ -154,7 +689,7 @@ impl LocalStore {
         Ok(())
     }
 
-    /// CJK-safe search powered by SQLite FTS5 trigram tokenizer.
+    /// CJK-safe search powered by SQLite FTS5 trigram tokenizer with safe query escaping.
     pub fn search_notes(&self, kb_id: Option<&str>, query: &str, limit: usize) -> CoreResult<Vec<SearchHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -190,6 +725,11 @@ impl LocalStore {
             return Ok(rows);
         }
 
+        let safe_query = escape_fts5_query(trimmed);
+        if safe_query.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let sql = if kb_id.is_some() {
             "SELECT kb_id, note_id, title, folder_path, snippet(notes_fts, 3, '[', ']', '…', 20)
              FROM notes_fts WHERE kb_id = ?1 AND notes_fts MATCH ?2 LIMIT ?3"
@@ -208,10 +748,10 @@ impl LocalStore {
             })
         };
         let rows: Vec<SearchHit> = if let Some(kb) = kb_id {
-            stmt.query_map(params![kb, trimmed, limit as i64], map_row)?
+            stmt.query_map(params![kb, safe_query, limit as i64], map_row)?
                 .collect::<rusqlite::Result<_>>()?
         } else {
-            stmt.query_map(params![trimmed, limit as i64], map_row)?
+            stmt.query_map(params![safe_query, limit as i64], map_row)?
                 .collect::<rusqlite::Result<_>>()?
         };
         Ok(rows)

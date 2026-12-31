@@ -1,0 +1,392 @@
+use async_trait::async_trait;
+use note_core::adapters::wizserver::WizServerAdapter;
+use note_core::db::{escape_fts5_query, LocalStore};
+use note_core::error::{CoreError, CoreResult};
+use note_core::facade::NoteCoreFacade;
+use note_core::models::{
+    ChangeBatch, Folder, KbKind, LocalNoteUpload, LoginRequest, NoteFormat, NoteRecord,
+    NoteSummary, RemoteKb, RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta,
+    SaveNoteInput, ServerCapabilities, Session, Tag, TagUpsert, UpsertResult,
+};
+use note_core::sync::SyncAdapter;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct MockAdapter {
+    conflict_once: Mutex<bool>,
+    fail_upsert: Mutex<bool>,
+    last_cursors: Mutex<BTreeMap<String, String>>,
+    upsert_calls: Mutex<usize>,
+    batch: Mutex<ChangeBatch>,
+}
+
+#[async_trait]
+impl SyncAdapter for MockAdapter {
+    async fn login(&self, req: LoginRequest) -> CoreResult<Session> {
+        Ok(Session {
+            account_id: format!("mock::{}", req.user_id),
+            user_id: req.user_id,
+            server_url: req.server_url,
+            personal_kb_id: "kb-personal".to_string(),
+            personal_kb_server: "https://mock".to_string(),
+            token: "tok".to_string(),
+        })
+    }
+
+    fn capabilities(&self) -> ServerCapabilities {
+        ServerCapabilities {
+            unified_change_cursor: true,
+            native_markdown: true,
+            optimistic_locking: true,
+            idempotency_keys: true,
+            content_addressed_resources: false,
+        }
+    }
+
+    async fn list_kbs(&self, _session: &Session) -> CoreResult<Vec<RemoteKb>> {
+        Ok(vec![
+            RemoteKb {
+                kb_id: "kb-personal".to_string(),
+                kind: KbKind::Personal,
+                name: "个人笔记".to_string(),
+                server_url: "https://mock".to_string(),
+                role_level: 0,
+                is_read_only: false,
+            },
+            RemoteKb {
+                kb_id: "kb-group-ro".to_string(),
+                kind: KbKind::Group,
+                name: "只读群组".to_string(),
+                server_url: "https://mock".to_string(),
+                role_level: 1000,
+                is_read_only: true,
+            },
+        ])
+    }
+
+    async fn pull_changes(
+        &self,
+        _session: &Session,
+        _kb: &RemoteKb,
+        cursors: &BTreeMap<String, String>,
+    ) -> CoreResult<ChangeBatch> {
+        *self.last_cursors.lock().unwrap() = cursors.clone();
+        Ok(self.batch.lock().unwrap().clone())
+    }
+
+    async fn create_folder(&self, _s: &Session, _kb: &RemoteKb, _path: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn rename_folder(&self, _s: &Session, _kb: &RemoteKb, _o: &str, _n: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn delete_folder(&self, _s: &Session, _kb: &RemoteKb, _p: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn upsert_tag(&self, _s: &Session, _kb: &RemoteKb, _t: &TagUpsert) -> CoreResult<Tag> {
+        Err(CoreError::Unimplemented("mock"))
+    }
+    async fn delete_tag(&self, _s: &Session, _kb: &RemoteKb, _id: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn fetch_note(&self, _s: &Session, kb: &RemoteKb, note_id: &str) -> CoreResult<RemoteNoteBody> {
+        Ok(RemoteNoteBody {
+            kb_id: kb.kb_id.clone(),
+            note_id: note_id.to_string(),
+            title: "Fetched.md".to_string(),
+            folder_path: "/".to_string(),
+            format: NoteFormat::Md,
+            body: "# Remote Body".to_string(),
+            remote_version: 2,
+            tag_ids: vec![],
+            updated_at: 200,
+        })
+    }
+    async fn upsert_note(
+        &self,
+        _s: &Session,
+        kb: &RemoteKb,
+        note: &LocalNoteUpload,
+        _base_version: Option<u64>,
+        _idempotency_key: &str,
+    ) -> CoreResult<UpsertResult> {
+        *self.upsert_calls.lock().unwrap() += 1;
+        if *self.fail_upsert.lock().unwrap() {
+            return Err(CoreError::Server {
+                code: 500,
+                message: "temporary failure".to_string(),
+            });
+        }
+        let mut conflict = self.conflict_once.lock().unwrap();
+        if *conflict {
+            *conflict = false;
+            return Ok(UpsertResult::Conflict {
+                remote_snapshot: RemoteNoteBody {
+                    kb_id: kb.kb_id.clone(),
+                    note_id: note.note_id.clone(),
+                    title: note.title.clone(),
+                    folder_path: note.folder_path.clone(),
+                    format: NoteFormat::Md,
+                    body: "REMOTE VERSION".to_string(),
+                    remote_version: 9,
+                    tag_ids: note.tag_ids.clone(),
+                    updated_at: 999,
+                },
+            });
+        }
+        Ok(UpsertResult::Ok {
+            note_id: note.note_id.clone(),
+            remote_version: 5,
+        })
+    }
+    async fn delete_note(&self, _s: &Session, _kb: &RemoteKb, _id: &str, _v: Option<u64>) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn restore_note(&self, _s: &Session, _kb: &RemoteKb, _id: &str) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn upload_resource(&self, _s: &Session, _kb: &RemoteKb, _id: &str, _r: ResourceUpload) -> CoreResult<RemoteResource> {
+        Err(CoreError::Unimplemented("mock"))
+    }
+    async fn download_resource(&self, _s: &Session, _kb: &RemoteKb, _id: &str, _n: &str) -> CoreResult<Vec<u8>> {
+        Err(CoreError::Unimplemented("mock"))
+    }
+    async fn list_revisions(&self, _s: &Session, _kb: &RemoteKb, _id: &str) -> CoreResult<Vec<RevisionMeta>> {
+        Ok(vec![])
+    }
+    async fn fetch_revision(&self, _s: &Session, _kb: &RemoteKb, _id: &str, _r: &str) -> CoreResult<RemoteNoteBody> {
+        Err(CoreError::Unimplemented("mock"))
+    }
+}
+
+#[test]
+fn wizserver_helpers_match_protocol() {
+    assert!(WizServerAdapter::parse_is_kb_owner(Some(&serde_json::json!("1"))));
+    assert!(WizServerAdapter::parse_is_kb_owner(Some(&serde_json::json!("TRUE"))));
+    assert!(WizServerAdapter::parse_is_kb_owner(Some(&serde_json::json!(true))));
+    assert!(!WizServerAdapter::parse_is_kb_owner(Some(&serde_json::json!("0"))));
+    assert!(!WizServerAdapter::parse_is_kb_owner(None));
+
+    assert_eq!(WizServerAdapter::normalize_category("My Notes"), "/My Notes/");
+    assert_eq!(WizServerAdapter::normalize_category("/工作/2026"), "/工作/2026/");
+    assert_eq!(WizServerAdapter::normalize_category(""), "/");
+
+    let md = "![a](index_files/img_1.webp) <img src=\"index_files/img_2.png?v=1\"> ![](index_files/img_1.webp)";
+    assert_eq!(
+        WizServerAdapter::extract_index_files_resources(md),
+        vec!["img_1.webp".to_string(), "img_2.png".to_string()]
+    );
+}
+
+#[test]
+fn fts5_search_handles_cjk_and_special_chars() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-1".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://example".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc-1", &kb).unwrap();
+    store
+        .save_local_note(&NoteRecord {
+            kb_id: "kb-1".to_string(),
+            note_id: "n-1".to_string(),
+            account_id: "acc-1".to_string(),
+            folder_path: "/架构".to_string(),
+            title: "下一代多平台架构.md".to_string(),
+            format: NoteFormat::Md,
+            body: "支持中文全文检索 CI/CD 与 C++ 兼容".to_string(),
+            remote_version: 1,
+            local_rev: 1,
+            dirty: false,
+            conflict_of: None,
+            is_pinned: false,
+            is_deleted: false,
+            created_at: 1,
+            updated_at: 1,
+            last_opened_at: None,
+            tag_ids: vec![],
+        })
+        .unwrap();
+
+    // 1-2 char LIKE fallback
+    assert_eq!(store.search_notes(Some("kb-1"), "架构", 10).unwrap().len(), 1);
+    // 3+ char trigram MATCH
+    assert_eq!(store.search_notes(Some("kb-1"), "全文检索", 10).unwrap().len(), 1);
+    // Special chars should never fail FTS5 parser
+    assert_eq!(escape_fts5_query("a-b \"c\":*"), "\"a-b\" \"\"\"c\"\":*\"");
+    let _ = store.search_notes(Some("kb-1"), "CI/CD -broken \"quote\"", 10).unwrap();
+}
+
+#[tokio::test]
+async fn facade_sync_save_conflict_and_read_only_guards() {
+    let adapter = Arc::new(MockAdapter::default());
+    let store = LocalStore::open_in_memory().unwrap();
+    let facade = NoteCoreFacade::new(store, adapter.clone());
+
+    facade
+        .login(LoginRequest {
+            server_url: "https://mock".to_string(),
+            user_id: "alice".to_string(),
+            password: "pw".to_string(),
+            tls_ca_pem: None,
+            tls_allow_fingerprint: None,
+            trust_self_signed: false,
+        })
+        .await
+        .unwrap();
+
+    // Read-only KB blocks writes
+    let ro_err = facade.save_note(SaveNoteInput {
+        kb_id: "kb-group-ro".to_string(),
+        note_id: None,
+        folder_path: "/".to_string(),
+        title: "nope".to_string(),
+        body: "blocked".to_string(),
+        tag_ids: vec![],
+    });
+    assert!(matches!(ro_err, Err(CoreError::ReadOnlyKb(_))));
+
+    // Save note locally + enqueue pending op
+    let saved = facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: None,
+            folder_path: "/项目".to_string(),
+            title: "测试笔记.md".to_string(),
+            body: "# Hello\n\nLocal draft".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    assert!(saved.dirty);
+    assert_eq!(facade.list_pending_ops(Some("kb-personal")).unwrap().len(), 1);
+
+    // Sync advances cursors, preserves dirty local note body, and flushes pending op
+    *adapter.batch.lock().unwrap() = ChangeBatch {
+        folders: vec![Folder {
+            kb_id: "kb-personal".to_string(),
+            path: "/项目".to_string(),
+            account_id: "mock::alice".to_string(),
+            name: "项目".to_string(),
+            parent_path: "/".to_string(),
+            updated_at: 10,
+            is_deleted: false,
+        }],
+        tags: vec![Tag {
+            kb_id: "kb-personal".to_string(),
+            tag_id: "t-1".to_string(),
+            account_id: "mock::alice".to_string(),
+            name: "工作".to_string(),
+            parent_tag_id: None,
+            version: 1,
+            is_deleted: false,
+        }],
+        notes: vec![NoteSummary {
+            kb_id: "kb-personal".to_string(),
+            note_id: saved.note_id.clone(),
+            account_id: "mock::alice".to_string(),
+            folder_path: "/项目".to_string(),
+            title: "REMOTE STALE".to_string(),
+            format: NoteFormat::Md,
+            remote_version: 1,
+            local_rev: 1,
+            dirty: false,
+            conflict_of: None,
+            is_pinned: false,
+            is_deleted: false,
+            updated_at: 5,
+            tag_ids: vec!["t-1".to_string()],
+        }],
+        deleted_note_ids: vec![],
+        next_cursors: BTreeMap::from([("note".to_string(), "42".to_string())]),
+        has_more: false,
+    };
+
+    let sync_report = facade.sync_kb("kb-personal").await.unwrap();
+    assert_eq!(sync_report.folders_updated, 1);
+    assert_eq!(sync_report.tags_updated, 1);
+    assert_eq!(sync_report.ops_flushed, 1);
+    assert_eq!(facade.list_pending_ops(Some("kb-personal")).unwrap().len(), 0);
+
+    let after = facade.get_note("kb-personal", &saved.note_id).unwrap().unwrap();
+    assert!(!after.dirty);
+    assert_eq!(after.remote_version, 5);
+    assert_eq!(after.title, "测试笔记.md"); // dirty protected against remote stale overwrite
+
+    // Simulate conflict during next edit -> creates conflict copy linked via conflict_of
+    *adapter.conflict_once.lock().unwrap() = true;
+    facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: Some(saved.note_id.clone()),
+            folder_path: "/项目".to_string(),
+            title: "测试笔记.md".to_string(),
+            body: "# Local Conflict Edit".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    let flush = facade.flush_pending_ops().await.unwrap();
+    assert_eq!(flush.conflicts, 1);
+    let all_notes = facade.list_notes("kb-personal", false).unwrap();
+    assert_eq!(all_notes.len(), 2);
+    assert!(all_notes.iter().any(|n| n.conflict_of.as_deref() == Some(&saved.note_id)));
+}
+
+#[test]
+fn convert_legacy_html_creates_md_copy_without_touching_original() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-p".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://mock".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc", &kb).unwrap();
+    store
+        .save_local_note(&NoteRecord {
+            kb_id: "kb-p".to_string(),
+            note_id: "legacy-1".to_string(),
+            account_id: "acc".to_string(),
+            folder_path: "/历史".to_string(),
+            title: "旧网页剪藏".to_string(),
+            format: NoteFormat::HtmlLegacy,
+            body: "<h1>标题</h1><p>正文内容</p>".to_string(),
+            remote_version: 1,
+            local_rev: 1,
+            dirty: false,
+            conflict_of: None,
+            is_pinned: false,
+            is_deleted: false,
+            created_at: 1,
+            updated_at: 1,
+            last_opened_at: None,
+            tag_ids: vec![],
+        })
+        .unwrap();
+    let facade = NoteCoreFacade::new(store, Arc::new(MockAdapter::default()));
+    // Direct edit on html_legacy must be rejected
+    assert!(matches!(
+        facade.save_note(SaveNoteInput {
+            kb_id: "kb-p".to_string(),
+            note_id: Some("legacy-1".to_string()),
+            folder_path: "/历史".to_string(),
+            title: "旧网页剪藏".to_string(),
+            body: "overwrite".to_string(),
+            tag_ids: vec![],
+        }),
+        Err(CoreError::LegacyHtmlReadOnly(_))
+    ));
+    let copy = facade
+        .convert_legacy_note_to_md_copy("kb-p", "legacy-1", "kb-p")
+        .unwrap();
+    assert_eq!(copy.format, NoteFormat::Md);
+    assert!(copy.body.contains("正文内容"));
+    let orig = facade.get_note("kb-p", "legacy-1").unwrap().unwrap();
+    assert_eq!(orig.format, NoteFormat::HtmlLegacy);
+}

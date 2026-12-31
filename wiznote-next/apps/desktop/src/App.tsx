@@ -1,11 +1,26 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
 import { FolderTree } from "./components/FolderTree";
 import { LoginModal } from "./components/LoginModal";
 import { WelcomeView } from "./components/WelcomeView";
-import { renderMarkdown } from "./markdown/renderer";
+import { renderMarkdown, sanitizeLegacyHtml } from "./markdown/renderer";
 import {
+  convertLegacyCopyRemote,
+  createFolderRemote,
+  deleteNoteRemote,
+  fetchNote,
+  flushPendingOps,
+  isTauriEnv,
+  listFolders,
+  listKbs,
+  listNotes,
+  listPendingOps,
+  listTags,
   loginAccount,
+  markNoteOpenedRemote,
+  restoreNoteRemote,
+  saveNote,
+  syncKb,
   type FolderItem,
   type KnowledgeBase,
   type LoginPayload,
@@ -159,9 +174,9 @@ export function App() {
   });
   const [showLogin, setShowLogin] = useState(false);
   const [showWelcome, setShowWelcome] = useState(true);
-  const [kbs] = useState<KnowledgeBase[]>(INITIAL_KBS);
+  const [kbs, setKbs] = useState<KnowledgeBase[]>(INITIAL_KBS);
   const [folders, setFolders] = useState<FolderItem[]>(INITIAL_FOLDERS);
-  const [tags] = useState<TagItem[]>(INITIAL_TAGS);
+  const [tags, setTags] = useState<TagItem[]>(INITIAL_TAGS);
   const [notes, setNotes] = useState<NoteItem[]>(INITIAL_NOTES);
   const [activeKbId, setActiveKbId] = useState<string>(INITIAL_KBS[0].kb_id);
   const [filter, setFilter] = useState<NavFilter>({ kind: "folder", path: "" });
@@ -169,6 +184,13 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [breaks, setBreaks] = useState<boolean>(true);
   const [viewMode, setViewMode] = useState<"split" | "edit" | "preview">("split");
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [pendingOpsCount, setPendingOpsCount] = useState(0);
+  const [syncMessage, setSyncMessage] = useState<string>("");
+  const saveTimerRef = useRef<number | null>(null);
+
+  const isConnected = !session.isOfflineDemo && isTauriEnv();
+  const personalKbId = kbs.find((k) => k.kind === "personal")?.kb_id ?? activeKbId;
 
   const activeKb = kbs.find((k) => k.kb_id === activeKbId) ?? kbs[0];
   const kbFolders = useMemo(
@@ -222,7 +244,9 @@ export function App() {
 
   const previewHtml = useMemo(() => {
     if (!activeNote) return "";
-    if (activeNote.format === "html_legacy") return activeNote.body;
+    if (activeNote.format === "html_legacy") {
+      return sanitizeLegacyHtml(activeNote.body);
+    }
     return renderMarkdown(activeNote.body, { breaks });
   }, [activeNote, breaks]);
 
@@ -235,6 +259,54 @@ export function App() {
     return filter.path || "全部笔记";
   }, [filter, kbTags]);
 
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, []);
+
+  const refreshKbFromCore = async (kbId: string) => {
+    const [nextFolders, nextTags, nextNotes, ops] = await Promise.all([
+      listFolders(kbId),
+      listTags(kbId),
+      listNotes(kbId, true),
+      listPendingOps(),
+    ]);
+    setFolders((prev) => [
+      ...prev.filter((f) => f.kb_id !== kbId),
+      ...nextFolders,
+    ]);
+    setTags((prev) => [...prev.filter((t) => t.kb_id !== kbId), ...nextTags]);
+    setNotes((prev) => [...prev.filter((n) => n.kb_id !== kbId), ...nextNotes]);
+    setPendingOpsCount(ops.length);
+    return nextNotes;
+  };
+
+  const handleSyncActiveKb = async (targetKbId?: string) => {
+    if (!isConnected) return;
+    const kbId = targetKbId ?? activeKbId;
+    setIsSyncing(true);
+    setSyncMessage("");
+    try {
+      const report = await syncKb(kbId);
+      const nextNotes = await refreshKbFromCore(kbId);
+      if (report) {
+        setSyncMessage(
+          `同步完成：目录 ${report.folders_updated}，笔记 ${report.notes_updated}，已上传 ${report.ops_flushed}`
+        );
+      }
+      if (!activeNoteId && nextNotes.length > 0) {
+        setActiveNoteId(nextNotes[0].note_id);
+      }
+    } catch (err) {
+      setSyncMessage(`同步失败：${typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误"}`);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   const markOpened = (kbId: string, noteId: string) => {
     const ts = nowStamp();
     setNotes((prev) =>
@@ -244,20 +316,68 @@ export function App() {
           : n
       )
     );
+    if (isConnected) {
+      void markNoteOpenedRemote(kbId, noteId);
+    }
   };
 
-  const handleOpenNote = (kbId: string, noteId: string) => {
+  const handleOpenNote = async (kbId: string, noteId: string) => {
     setActiveKbId(kbId);
     setFilter({ kind: "folder", path: "" });
     setActiveNoteId(noteId);
     setShowWelcome(false);
     markOpened(kbId, noteId);
+    if (isConnected) {
+      try {
+        const fetched = await fetchNote(kbId, noteId);
+        if (fetched) {
+          setNotes((prev) =>
+            prev.map((n) =>
+              n.kb_id === kbId && n.note_id === noteId ? fetched : n
+            )
+          );
+        }
+      } catch (err) {
+        setSyncMessage(`拉取正文失败：${typeof err === "string" ? err : err instanceof Error ? err.message : "离线"}`);
+      }
+    }
   };
 
   const handleLogin = async (payload: LoginPayload) => {
     const nextSession = await loginAccount(payload);
     setSession(nextSession);
     setShowLogin(false);
+    if (!nextSession.isOfflineDemo && isTauriEnv()) {
+      setIsSyncing(true);
+      setSyncMessage("正在加载知识库…");
+      try {
+        const remoteKbs = await listKbs();
+        if (remoteKbs.length > 0) {
+          setKbs(remoteKbs);
+          const firstKb = remoteKbs[0].kb_id;
+          setActiveKbId(firstKb);
+          setFilter({ kind: "folder", path: "" });
+          const report = await syncKb(firstKb);
+          const loadedNotes = await refreshKbFromCore(firstKb);
+          setFolders((prev) => prev.filter((f) => f.kb_id === firstKb));
+          setTags((prev) => prev.filter((t) => t.kb_id === firstKb));
+          setNotes(loadedNotes);
+          if (loadedNotes.length > 0) {
+            setActiveNoteId(loadedNotes[0].note_id);
+          }
+          setShowWelcome(loadedNotes.length === 0);
+          setSyncMessage(
+            report
+              ? `已登录并同步：${loadedNotes.length} 篇笔记`
+              : "已登录"
+          );
+        }
+      } catch (err) {
+        setSyncMessage(`初始同步失败：${typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误"}`);
+      } finally {
+        setIsSyncing(false);
+      }
+    }
   };
 
   const handleCreateFolder = (parentPath: string, name: string) => {
@@ -270,6 +390,12 @@ export function App() {
     ]);
     setFilter({ kind: "folder", path });
     setShowWelcome(false);
+    if (isConnected) {
+      void createFolderRemote(activeKbId, path)
+        .then(() => listPendingOps())
+        .then((ops) => setPendingOpsCount(ops.length))
+        .catch((err) => setSyncMessage(`创建目录失败：${String(err)}`));
+    }
   };
 
   const handleCreateNote = (targetKbId?: string) => {
@@ -300,6 +426,19 @@ export function App() {
     }
     setActiveNoteId(id);
     setShowWelcome(false);
+    if (isConnected) {
+      void saveNote({
+        kb_id: kbId,
+        note_id: id,
+        folder_path: folder,
+        title: newNote.title,
+        body: newNote.body,
+        tag_ids: tagIds,
+      })
+        .then(() => listPendingOps())
+        .then((ops) => setPendingOpsCount(ops.length))
+        .catch((err) => setSyncMessage(`新建保存失败：${String(err)}`));
+    }
   };
 
   const handleMoveToTrash = () => {
@@ -311,6 +450,12 @@ export function App() {
           : n
       )
     );
+    if (isConnected) {
+      void deleteNoteRemote(activeNote.kb_id, activeNote.note_id)
+        .then(() => listPendingOps())
+        .then((ops) => setPendingOpsCount(ops.length))
+        .catch((err) => setSyncMessage(`删除失败：${String(err)}`));
+    }
   };
 
   const handleRestoreNote = () => {
@@ -322,10 +467,23 @@ export function App() {
           : n
       )
     );
+    if (isConnected) {
+      void restoreNoteRemote(activeNote.kb_id, activeNote.note_id)
+        .then(() => listPendingOps())
+        .then((ops) => setPendingOpsCount(ops.length))
+        .catch((err) => setSyncMessage(`恢复失败：${String(err)}`));
+    }
   };
 
   const handleBodyChange = (next: string) => {
     if (!activeNote || isReadOnly) return;
+    const snapshot = {
+      kb_id: activeNote.kb_id,
+      note_id: activeNote.note_id,
+      folder_path: activeNote.folder_path,
+      title: activeNote.title,
+      tag_ids: activeNote.tag_ids,
+    };
     setNotes((prev) =>
       prev.map((n) =>
         n.note_id === activeNote.note_id && n.kb_id === activeNote.kb_id
@@ -333,18 +491,55 @@ export function App() {
           : n
       )
     );
+    if (isConnected) {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        void saveNote({ ...snapshot, body: next })
+          .then(() => listPendingOps())
+          .then((ops) => {
+            setPendingOpsCount(ops.length);
+            setSyncMessage("已本地落盘，待同步队列已更新");
+          })
+          .catch((err) => setSyncMessage(`本地保存失败：${String(err)}`));
+      }, 600);
+    }
   };
 
-  const handleConvertLegacyCopy = () => {
+  const handleConvertLegacyCopy = async () => {
     if (!activeNote || activeNote.format !== "html_legacy") return;
-    const textBody = activeNote.body
+    if (isConnected) {
+      try {
+        const copy = await convertLegacyCopyRemote(
+          activeNote.kb_id,
+          activeNote.note_id,
+          personalKbId
+        );
+        if (copy) {
+          setNotes((prev) => [copy, ...prev]);
+          setActiveKbId(copy.kb_id);
+          setFilter({ kind: "folder", path: copy.folder_path });
+          setActiveNoteId(copy.note_id);
+          setShowWelcome(false);
+          const ops = await listPendingOps();
+          setPendingOpsCount(ops.length);
+          setSyncMessage("已另存为可编辑的 Markdown 副本");
+          return;
+        }
+      } catch (err) {
+        setSyncMessage(`转换副本失败：${String(err)}`);
+        return;
+      }
+    }
+    const textBody = sanitizeLegacyHtml(activeNote.body)
       .replace(/<h1[^>]*>(.*?)<\/h1>/gi, "# $1\n\n")
       .replace(/<p[^>]*>(.*?)<\/p>/gi, "$1\n\n")
       .replace(/<[^>]+>/g, "")
       .trim();
     const ts = nowStamp();
     const copy: NoteItem = {
-      kb_id: "personal-local",
+      kb_id: personalKbId,
       note_id: `note-copy-${Date.now()}`,
       folder_path: activeNote.folder_path,
       title: `${activeNote.title}（Markdown 副本）`,
@@ -356,7 +551,7 @@ export function App() {
       dirty: true,
     };
     setNotes((prev) => [copy, ...prev]);
-    setActiveKbId("personal-local");
+    setActiveKbId(personalKbId);
     setFilter({ kind: "folder", path: copy.folder_path });
     setActiveNoteId(copy.note_id);
     setShowWelcome(false);
@@ -388,6 +583,13 @@ export function App() {
               setShowWelcome(false);
               const first = notes.find((n) => n.kb_id === kb.kb_id && !n.is_deleted);
               if (first) setActiveNoteId(first.note_id);
+              if (isConnected) {
+                void refreshKbFromCore(kb.kb_id).then((loaded) => {
+                  if (loaded.length === 0) {
+                    void handleSyncActiveKb(kb.kb_id);
+                  }
+                });
+              }
             }}
           >
             <span className="nav-item-text">{kb.name}</span>
@@ -493,6 +695,8 @@ export function App() {
         </div>
         <div className="active-folder-hint">
           {activeKb.name} / {activeFilterLabel}
+          {pendingOpsCount > 0 && ` · 待同步 ${pendingOpsCount}`}
+          {syncMessage && ` · ${syncMessage}`}
         </div>
         <div className="note-list">
           {visibleNotes.map((note) => (
@@ -500,15 +704,19 @@ export function App() {
               key={note.note_id}
               className={`note-card ${!showWelcome && activeNote?.note_id === note.note_id ? "active" : ""}`}
               onClick={() => {
-                setActiveNoteId(note.note_id);
-                setShowWelcome(false);
-                markOpened(note.kb_id, note.note_id);
+                void handleOpenNote(note.kb_id, note.note_id);
               }}
             >
               <div className="note-title">
                 {note.title}
                 {!note.last_opened_at && !note.is_deleted && (
                   <span className="badge-unread">未读</span>
+                )}
+                {note.dirty && !note.is_deleted && (
+                  <span className="badge-unread">待同步</span>
+                )}
+                {note.conflict_of && (
+                  <span className="badge-ro">冲突副本</span>
                 )}
                 {note.format === "html_legacy" && <span className="badge-legacy">HTML</span>}
               </div>
@@ -542,7 +750,7 @@ export function App() {
             kbs={kbs}
             notes={notes}
             onOpenNote={handleOpenNote}
-            onCreatePersonalNote={() => handleCreateNote("personal-local")}
+            onCreatePersonalNote={() => handleCreateNote(personalKbId)}
           />
         ) : (
           <>
@@ -552,6 +760,18 @@ export function App() {
                 {activeKb.is_read_only && <span className="badge-ro">群组只读</span>}
               </div>
               <div className="toolbar-actions">
+                {isConnected && (
+                  <button
+                    type="button"
+                    className="btn-account"
+                    disabled={isSyncing}
+                    onClick={() => {
+                      void (pendingOpsCount > 0 ? flushPendingOps().then(() => handleSyncActiveKb()) : handleSyncActiveKb());
+                    }}
+                  >
+                    {isSyncing ? "同步中…" : pendingOpsCount > 0 ? `同步 (${pendingOpsCount})` : "同步"}
+                  </button>
+                )}
                 {activeNote && !activeKb.is_read_only && !activeNote.is_deleted && (
                   <button
                     type="button"
