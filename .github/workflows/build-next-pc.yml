@@ -31,6 +31,9 @@ jobs:
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
           if ($env:GITHUB_REF -like "refs/tags/next-v*") {
             $releaseVersion = $env:GITHUB_REF_NAME -replace '^next-v', ''
+            if ($releaseVersion -ne $baseVersion) {
+              throw "Tag version ('$releaseVersion') does not match tauri.conf.json version ('$baseVersion')."
+            }
           } else {
             $releaseVersion = "$baseVersion-$shortSha"
           }

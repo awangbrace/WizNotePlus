@@ -686,7 +686,7 @@ impl LocalStore {
                 .query_map(params![kb_id, old_note_id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<_>>()?;
             rows
         };
         for (op_id, payload_json) in queued {
@@ -908,7 +908,7 @@ impl LocalStore {
                 .query_map(params![kb_id, old_clean, prefix], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<_>>()?;
             rows
         };
         for (p, acc) in affected {
@@ -960,7 +960,7 @@ impl LocalStore {
                 .query_map(params![kb_id, new_clean, new_prefix], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<_>>()?;
             rows
         };
         for (nid, title, body, fpath) in moved_notes {

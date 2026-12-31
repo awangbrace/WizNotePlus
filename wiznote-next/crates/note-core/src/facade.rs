@@ -161,6 +161,17 @@ impl NoteCoreFacade {
         };
         if let Some(ref rec) = existing {
             if rec.dirty || (!rec.body.is_empty() && rec.body_version >= rec.remote_version) {
+                if !rec.dirty
+                    && rec.format == NoteFormat::Md
+                    && crate::adapters::wizserver::WizServerAdapter::looks_like_wiz_html(&rec.body)
+                {
+                    let mut cleaned = rec.clone();
+                    cleaned.body =
+                        crate::adapters::wizserver::WizServerAdapter::unwrap_md_html(&rec.body);
+                    let store = self.store.lock().expect("store lock poisoned");
+                    let _ = store.save_local_note(&cleaned);
+                    return Ok(cleaned);
+                }
                 return Ok(rec.clone());
             }
         }

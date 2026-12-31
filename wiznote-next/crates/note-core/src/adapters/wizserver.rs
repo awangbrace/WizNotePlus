@@ -94,35 +94,184 @@ impl WizServerAdapter {
         }
     }
 
-    /// Unwraps the `<!DOCTYPE html>...<body><pre>...</pre></body></html>` shell used when
-    /// storing standard Markdown inside `wizserver`, and unescapes HTML entities.
-    /// Requires a strict `<pre>` / `<pre ...>` opening tag AND a matching `</pre>` closing tag
-    /// so plain Markdown containing `<prefix>` or unclosed `<pre` is returned verbatim.
+    /// Returns true when a Markdown note body is wrapped in a WizNote HTML document shell
+    /// (`<!doctype html>`, `<html`, `<body`, or a `<pre>...</pre>` wrapper).
+    pub fn looks_like_wiz_html(raw: &str) -> bool {
+        let trimmed = raw.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("<!doctype html")
+            || lower.starts_with("<html")
+            || lower.contains("<body")
+            || (lower.starts_with("<pre")
+                && matches!(
+                    lower.as_bytes().get(4).copied(),
+                    Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
+                )
+                && lower.contains("</pre>"))
+    }
+
+    /// Unwraps WizNote HTML wrappers around Markdown notes into clean Markdown text,
+    /// matching `WizHtmlMarkdownConverter.extractMarkdownFromWizHtml`:
+    /// - Supports both `<body><pre>...</pre></body>` and WizNote's `<div>`/`<p>`/`<br>` shells
+    ///   (including `<head><style id="wiz_custom_css">...</style></head>`).
+    /// - Leaves plain Markdown (even if it contains `<prefix>` or inline HTML) untouched.
     pub fn unwrap_md_html(raw_html: &str) -> String {
-        let lower = raw_html.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
-        let mut search_from = 0;
-        while let Some(rel) = lower[search_from..].find("<pre") {
-            let pre_open = search_from + rel;
-            let next_byte = bytes.get(pre_open + 4).copied();
-            let valid_tag_boundary =
-                matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n'));
-            if valid_tag_boundary {
-                let after_open = &raw_html[pre_open..];
-                if let Some(gt) = after_open.find('>') {
-                    let inner_start = pre_open + gt + 1;
-                    let inner_lower = &lower[inner_start..];
-                    if let Some(close_rel) = inner_lower.rfind("</pre>") {
-                        let inner_end = inner_start + close_rel;
-                        let inner = &raw_html[inner_start..inner_end];
-                        return Self::unescape_html_entities(inner);
+        if raw_html.trim().is_empty() {
+            return String::new();
+        }
+        if !Self::looks_like_wiz_html(raw_html) {
+            return raw_html.to_string();
+        }
+
+        // 1. Extract <body>...</body> if present
+        let mut content = Self::extract_body_inner(raw_html).unwrap_or(raw_html).to_string();
+
+        // 2. Strip <script>...</script> and <style>...</style> blocks
+        content = Self::strip_tag_block(&content, "script");
+        content = Self::strip_tag_block(&content, "style");
+
+        // 3. Fast path: single <pre>...</pre> wrapper
+        let trimmed = content.trim();
+        let trimmed_lower = trimmed.to_ascii_lowercase();
+        if trimmed_lower.starts_with("<pre")
+            && matches!(
+                trimmed_lower.as_bytes().get(4).copied(),
+                Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
+            )
+        {
+            if let Some(gt) = trimmed.find('>') {
+                if let Some(close_rel) = trimmed_lower[gt + 1..].rfind("</pre>") {
+                    let close_abs = gt + 1 + close_rel;
+                    if trimmed[close_abs + 6..].trim().is_empty() {
+                        let inner = &trimmed[gt + 1..close_abs];
+                        return Self::unescape_html_entities(inner).replace("\r\n", "\n");
                     }
                 }
+            }
+        }
+
+        // 4. WizNote <div>/<p>/<br> shell conversion
+        let lower_now = content.to_ascii_lowercase();
+        let has_block_div_or_p = Self::contains_open_tag(&lower_now, "div")
+            || Self::contains_open_tag(&lower_now, "p");
+        if has_block_div_or_p {
+            content = content.replace("\r\n", "").replace('\n', "");
+        }
+
+        let mut out = String::with_capacity(content.len());
+        let bytes = content.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                if let Some(rel_gt) = content[i..].find('>') {
+                    let tag_raw = &content[i + 1..i + rel_gt];
+                    let tag_trimmed = tag_raw.trim();
+                    let tag_lower = tag_trimmed.to_ascii_lowercase();
+                    let is_closing = tag_lower.starts_with('/');
+                    let name = tag_lower
+                        .trim_start_matches('/')
+                        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or("");
+
+                    if !is_closing && name == "br" {
+                        out.push('\n');
+                    } else if is_closing
+                        && matches!(
+                            name,
+                            "div"
+                                | "p"
+                                | "li"
+                                | "h1"
+                                | "h2"
+                                | "h3"
+                                | "h4"
+                                | "h5"
+                                | "h6"
+                                | "tr"
+                                | "blockquote"
+                        )
+                    {
+                        // Avoid doubling newline for empty `<div><br/></div>` or `<p><br/></p>`
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    i += rel_gt + 1;
+                    continue;
+                }
+            }
+            if let Some(ch) = content[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
                 break;
             }
-            search_from = pre_open + 4;
         }
-        raw_html.to_string()
+
+        let mut md = Self::unescape_html_entities(&out).replace("\r\n", "\n");
+        if md.ends_with('\n') {
+            md.pop();
+        }
+        md
+    }
+
+    fn extract_body_inner(html: &str) -> Option<&str> {
+        let lower = html.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find("<body") {
+            let open = pos + rel;
+            let next = bytes.get(open + 5).copied();
+            if matches!(next, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                let gt = html[open..].find('>')? + open;
+                let close = lower[gt + 1..].rfind("</body>").map(|r| gt + 1 + r);
+                return Some(match close {
+                    Some(c) => &html[gt + 1..c],
+                    None => &html[gt + 1..],
+                });
+            }
+            pos = open + 5;
+        }
+        None
+    }
+
+    fn strip_tag_block(input: &str, tag: &str) -> String {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        let mut cur = input.to_string();
+        loop {
+            let lower = cur.to_ascii_lowercase();
+            let Some(start) = lower.find(&open_pat) else {
+                break;
+            };
+            let next = lower.as_bytes().get(start + open_pat.len()).copied();
+            if !matches!(next, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                break;
+            }
+            if let Some(end_rel) = lower[start..].find(&close_pat) {
+                let end = start + end_rel + close_pat.len();
+                cur.replace_range(start..end, "");
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn contains_open_tag(lower: &str, tag: &str) -> bool {
+        let pat = format!("<{tag}");
+        let bytes = lower.as_bytes();
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(&pat) {
+            let idx = pos + rel;
+            let next = bytes.get(idx + pat.len()).copied();
+            if matches!(next, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                return true;
+            }
+            pos = idx + pat.len();
+        }
+        false
     }
 
     fn percent_encode_segment(seg: &str) -> String {
@@ -138,12 +287,41 @@ impl WizServerAdapter {
     }
 
     fn unescape_html_entities(s: &str) -> String {
-        s.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&#x27;", "'")
-            .replace("&amp;", "&")
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(amp) = rest.find('&') {
+            out.push_str(&rest[..amp]);
+            let after_amp = &rest[amp + 1..];
+            if let Some(semi) = after_amp.find(';') {
+                if semi <= 10 {
+                    let entity = &after_amp[..semi];
+                    let decoded = match entity {
+                        "nbsp" => Some(' '),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "amp" => Some('&'),
+                        e if e.starts_with("#x") || e.starts_with("#X") => {
+                            u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
+                        }
+                        e if e.starts_with('#') => {
+                            e[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        }
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        rest = &after_amp[semi + 1..];
+                        continue;
+                    }
+                }
+            }
+            out.push('&');
+            rest = after_amp;
+        }
+        out.push_str(rest);
+        out
     }
 
     /// Extracts bare filenames referenced under `index_files/` for `wizserver` save payloads.
@@ -589,7 +767,7 @@ impl SyncAdapter for WizServerAdapter {
         let url = format!("{kb_base}/ks/category/rename/{}", kb.kb_id);
         let resp: serde_json::Value = self
             .current_client()
-            .post(&url)
+            .put(&url)
             .header("X-Wiz-Token", &session.token)
             .json(&serde_json::json!({
                 "oldCategory": Self::normalize_category(old_path),
@@ -729,7 +907,11 @@ impl SyncAdapter for WizServerAdapter {
             .json()
             .await?;
         Self::ensure_wiz_ok(&resp, "fetch_note failed")?;
-        let info = resp.get("info").cloned().unwrap_or(serde_json::Value::Null);
+        let info = resp
+            .get("info")
+            .or_else(|| resp.get("result").and_then(|v| v.get("info")))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         let title = info
             .get("title")
             .and_then(|v| v.as_str())
@@ -742,6 +924,7 @@ impl SyncAdapter for WizServerAdapter {
         };
         let raw_html = resp
             .get("html")
+            .or_else(|| resp.get("result").and_then(|v| v.get("html")))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let body = if format == NoteFormat::Md {
@@ -801,7 +984,7 @@ impl SyncAdapter for WizServerAdapter {
             title.replace('<', "&lt;").replace('>', "&gt;"),
             note.body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
         );
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "kbGuid": kb.kb_id,
             "docGuid": note.note_id,
             "title": title,
@@ -809,6 +992,9 @@ impl SyncAdapter for WizServerAdapter {
             "html": html,
             "resources": resources,
         });
+        if !note.tag_ids.is_empty() {
+            payload["tags"] = serde_json::Value::String(note.tag_ids.join("*"));
+        }
 
         let (resp, doc_id) = if base_version.is_some() {
             let url = format!("{kb_base}/ks/note/save/{}/{}", kb.kb_id, note.note_id);

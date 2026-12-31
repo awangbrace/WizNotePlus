@@ -1,6 +1,16 @@
 use std::process::Command;
 
 fn main() {
+    if let Ok(output) = Command::new("git").args(["rev-parse", "--git-path", "HEAD"]).output() {
+        if output.status.success() {
+            if let Ok(head_path) = String::from_utf8(output.stdout) {
+                let head_path = head_path.trim();
+                if !head_path.is_empty() {
+                    println!("cargo:rerun-if-changed={head_path}");
+                }
+            }
+        }
+    }
     let git_hash = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .output()

@@ -608,3 +608,21 @@ fn save_note_coalesces_pending_ops_and_rekey_updates_pending_entity_id() {
     assert_eq!(ops[0].op_type, "create");
     assert!(ops[0].payload_json.contains("\"v2\""));
 }
+
+#[test]
+fn wizserver_unwrap_md_html_handles_div_shell_and_numeric_entities() {
+    let html = concat!(
+        "<!doctype html><html><head>",
+        "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">",
+        "<style id=\"wiz_custom_css\">.wiz-editor-body { font-size: 12pt; }</style>",
+        "</head><body class=\"wiz-editor-body\">",
+        "<div># 整理目标</div>",
+        "<div><br/></div>",
+        "<div>- item &amp; &#123;A&#125; &#x27;ok&#x27; &lt;tag&gt;</div>",
+        "</body></html>"
+    );
+    let md = WizServerAdapter::unwrap_md_html(html);
+    assert_eq!(md, "# 整理目标\n\n- item & {A} 'ok' <tag>");
+    assert!(WizServerAdapter::looks_like_wiz_html(html));
+    assert!(!WizServerAdapter::looks_like_wiz_html("# Plain Markdown\n<prefix>"));
+}

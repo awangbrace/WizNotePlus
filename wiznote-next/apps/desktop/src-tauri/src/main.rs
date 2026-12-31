@@ -103,8 +103,22 @@ async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionI
         tls_ca_pem,
         trust_self_signed,
     };
-    if let Ok(json) = serde_json::to_string_pretty(&persisted) {
-        let _ = std::fs::write(&state.session_file, json);
+    match serde_json::to_string_pretty(&persisted) {
+        Ok(json) => {
+            if let Err(err) = std::fs::write(&state.session_file, json) {
+                eprintln!("failed to persist session.json: {err}");
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o600);
+                    if let Err(err) = std::fs::set_permissions(&state.session_file, perms) {
+                        eprintln!("failed to restrict session.json permissions: {err}");
+                    }
+                }
+            }
+        }
+        Err(err) => eprintln!("failed to serialize session.json: {err}"),
     }
     Ok(SessionInfo {
         account_id: session.account_id,
