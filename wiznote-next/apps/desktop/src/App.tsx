@@ -1,0 +1,641 @@
+import { useMemo, useState } from "react";
+import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
+import { FolderTree } from "./components/FolderTree";
+import { LoginModal } from "./components/LoginModal";
+import { WelcomeView } from "./components/WelcomeView";
+import { renderMarkdown } from "./markdown/renderer";
+import {
+  loginAccount,
+  type FolderItem,
+  type KnowledgeBase,
+  type LoginPayload,
+  type NoteItem,
+  type SessionInfo,
+  type TagItem,
+} from "./services/coreBridge";
+
+const INITIAL_KBS: KnowledgeBase[] = [
+  { kb_id: "personal-local", kind: "personal", name: "个人笔记", is_read_only: false },
+  { kb_id: "group-infra-ro", kind: "group", name: "共享目录 · 团队架构", is_read_only: true },
+];
+
+const INITIAL_FOLDERS: FolderItem[] = [
+  { kb_id: "personal-local", path: "/工作日志", name: "工作日志", parent_path: "/" },
+  { kb_id: "personal-local", path: "/工作日志/2026", name: "2026", parent_path: "/工作日志" },
+  { kb_id: "personal-local", path: "/工作日志/2026/12月", name: "12月", parent_path: "/工作日志/2026" },
+  { kb_id: "personal-local", path: "/项目", name: "项目", parent_path: "/" },
+  { kb_id: "personal-local", path: "/项目/WizNoteNext", name: "WizNoteNext", parent_path: "/项目" },
+  { kb_id: "personal-local", path: "/历史迁移", name: "历史迁移", parent_path: "/" },
+  { kb_id: "group-infra-ro", path: "/规范", name: "规范", parent_path: "/" },
+  { kb_id: "group-infra-ro", path: "/规范/Markdown", name: "Markdown", parent_path: "/规范" },
+  { kb_id: "group-infra-ro", path: "/部署手册", name: "部署手册", parent_path: "/" },
+];
+
+const INITIAL_TAGS: TagItem[] = [
+  { kb_id: "personal-local", tag_id: "tag-ci", name: "CI/CD" },
+  { kb_id: "personal-local", tag_id: "tag-arch", name: "架构" },
+  { kb_id: "personal-local", tag_id: "tag-legacy", name: "历史迁移" },
+  { kb_id: "group-infra-ro", tag_id: "tag-spec", name: "规范" },
+];
+
+const INITIAL_NOTES: NoteItem[] = [
+  {
+    kb_id: "personal-local",
+    note_id: "note-daily-20261230",
+    folder_path: "/工作日志/2026/12月",
+    title: "2026年12月30日 交付内容",
+    format: "md",
+    updated_at: "2026-12-30 14:20",
+    last_opened_at: "2026-12-31 09:40",
+    tag_ids: ["tag-ci"],
+    body: `# 2026年12月30日
+
+交付内容
+
+1. gi环境部署，迁移
+   * ci
+     http://172.16.0.99:8080/pa_lu/ci 转移到 http://172.16.0.99:8080/gpu-runtime/ci
+   * source
+     都转移到 http://172.16.0.99:8080/gpu-runtime 下，包括下面的仓库：
+     * http://172.16.0.99:8080/pa_lu/common
+     * http://172.16.0.99:8080/pa_lu/cuda-runtime
+
+     已完成
+
+1. 环境交付
+   1. ci gate 交付
+   1. ci build 交付
+   1. ai review 交付
+   1. ci test 没有交付
+
+1. 文档更新。
+`,
+  },
+  {
+    kb_id: "personal-local",
+    note_id: "note-arch-plan",
+    folder_path: "/项目/WizNoteNext",
+    title: "PC 客户端架构要点",
+    format: "md",
+    updated_at: "2026-12-31 11:38",
+    last_opened_at: "2026-12-31 11:42",
+    tag_ids: ["tag-arch"],
+    body: `# WizNote Next 架构要点
+
+- 桌面端：Tauri 2 + React + CodeMirror 6
+- 核心层：Rust \`note-core\`（SQLite + FTS5 trigram + \`SyncAdapter\`）
+- Android 端：保留现有 Kotlin/Compose UI，后期通过 UniFFI 复用 \`NoteCoreFacade\`
+`,
+  },
+  {
+    kb_id: "personal-local",
+    note_id: "note-legacy-html",
+    folder_path: "/历史迁移",
+    title: "旧版网页剪藏（只读保护示例）",
+    format: "html_legacy",
+    updated_at: "2026-11-18 09:15",
+    tag_ids: ["tag-legacy"],
+    body: `<h1>旧版 HTML 笔记</h1><p>为防止 HTML → Markdown → HTML 有损回写破坏原有表格和样式，该笔记默认只读。</p>`,
+  },
+  {
+    kb_id: "personal-local",
+    note_id: "note-trash-sample",
+    folder_path: "/工作日志",
+    title: "已删除草稿示例（回收站）",
+    format: "md",
+    updated_at: "2026-12-19 18:00",
+    tag_ids: [],
+    is_deleted: true,
+    body: `# 旧草稿\n\n可在回收站中一键恢复到原目录。`,
+  },
+  {
+    kb_id: "group-infra-ro",
+    note_id: "note-group-spec",
+    folder_path: "/规范/Markdown",
+    title: "共享群组：Markdown 渲染约定",
+    format: "md",
+    updated_at: "2026-12-28 17:40",
+    tag_ids: ["tag-spec"],
+    body: `# 共享规范
+
+- 当前群组为只读（\`userGroup >= 1000\` 且非 Owner）。
+- UI 与 \`NoteCoreFacade\` 双层拦截写入请求。
+`,
+  },
+  {
+    kb_id: "group-infra-ro",
+    note_id: "note-group-deploy",
+    folder_path: "/部署手册",
+    title: "Docker wizserver 自签证书说明",
+    format: "md",
+    updated_at: "2026-12-20 10:05",
+    last_opened_at: "2026-12-29 16:10",
+    tag_ids: ["tag-spec"],
+    body: `# 自签证书配置
+
+- 登录窗口已支持自定义 CA（PEM）或 SHA-256 指纹 Pinning。
+- 所有请求统一经 Rust Core 发起，避免 WebView 弹窗报错。
+`,
+  },
+];
+
+type NavFilter =
+  | { kind: "folder"; path: string }
+  | { kind: "tag"; tagId: string }
+  | { kind: "trash" };
+
+function nowStamp(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function App() {
+  const [session, setSession] = useState<SessionInfo>({
+    accountId: "offline-preview",
+    serverUrl: "离线演示模式",
+    userId: "未登录（预览）",
+    isOfflineDemo: true,
+  });
+  const [showLogin, setShowLogin] = useState(false);
+  const [showWelcome, setShowWelcome] = useState(true);
+  const [kbs] = useState<KnowledgeBase[]>(INITIAL_KBS);
+  const [folders, setFolders] = useState<FolderItem[]>(INITIAL_FOLDERS);
+  const [tags] = useState<TagItem[]>(INITIAL_TAGS);
+  const [notes, setNotes] = useState<NoteItem[]>(INITIAL_NOTES);
+  const [activeKbId, setActiveKbId] = useState<string>(INITIAL_KBS[0].kb_id);
+  const [filter, setFilter] = useState<NavFilter>({ kind: "folder", path: "" });
+  const [activeNoteId, setActiveNoteId] = useState<string>(INITIAL_NOTES[0].note_id);
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [breaks, setBreaks] = useState<boolean>(true);
+  const [viewMode, setViewMode] = useState<"split" | "edit" | "preview">("split");
+
+  const activeKb = kbs.find((k) => k.kb_id === activeKbId) ?? kbs[0];
+  const kbFolders = useMemo(
+    () => folders.filter((f) => f.kb_id === activeKbId),
+    [folders, activeKbId]
+  );
+  const kbTags = useMemo(
+    () => tags.filter((t) => t.kb_id === activeKbId),
+    [tags, activeKbId]
+  );
+  const kbNotesActive = useMemo(
+    () => notes.filter((n) => n.kb_id === activeKbId && !n.is_deleted),
+    [notes, activeKbId]
+  );
+  const kbNotesTrash = useMemo(
+    () => notes.filter((n) => n.kb_id === activeKbId && n.is_deleted),
+    [notes, activeKbId]
+  );
+
+  const visibleNotes = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const base = filter.kind === "trash" ? kbNotesTrash : kbNotesActive;
+    return base.filter((n) => {
+      if (filter.kind === "folder" && filter.path) {
+        if (
+          n.folder_path !== filter.path &&
+          !n.folder_path.startsWith(`${filter.path}/`)
+        ) {
+          return false;
+        }
+      } else if (filter.kind === "tag") {
+        if (!n.tag_ids.includes(filter.tagId)) return false;
+      }
+      if (!q) return true;
+      return (
+        n.title.toLowerCase().includes(q) ||
+        n.body.toLowerCase().includes(q) ||
+        n.folder_path.toLowerCase().includes(q)
+      );
+    });
+  }, [kbNotesActive, kbNotesTrash, filter, searchQuery]);
+
+  const activeNote =
+    visibleNotes.find((n) => n.note_id === activeNoteId) ?? visibleNotes[0];
+
+  const isReadOnly =
+    activeKb.is_read_only ||
+    !activeNote ||
+    Boolean(activeNote.is_deleted) ||
+    activeNote.format === "html_legacy";
+
+  const previewHtml = useMemo(() => {
+    if (!activeNote) return "";
+    if (activeNote.format === "html_legacy") return activeNote.body;
+    return renderMarkdown(activeNote.body, { breaks });
+  }, [activeNote, breaks]);
+
+  const activeFilterLabel = useMemo(() => {
+    if (filter.kind === "trash") return "回收站";
+    if (filter.kind === "tag") {
+      const t = kbTags.find((x) => x.tag_id === filter.tagId);
+      return `标签：${t?.name ?? filter.tagId}`;
+    }
+    return filter.path || "全部笔记";
+  }, [filter, kbTags]);
+
+  const markOpened = (kbId: string, noteId: string) => {
+    const ts = nowStamp();
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.kb_id === kbId && n.note_id === noteId
+          ? { ...n, last_opened_at: ts }
+          : n
+      )
+    );
+  };
+
+  const handleOpenNote = (kbId: string, noteId: string) => {
+    setActiveKbId(kbId);
+    setFilter({ kind: "folder", path: "" });
+    setActiveNoteId(noteId);
+    setShowWelcome(false);
+    markOpened(kbId, noteId);
+  };
+
+  const handleLogin = async (payload: LoginPayload) => {
+    const nextSession = await loginAccount(payload);
+    setSession(nextSession);
+    setShowLogin(false);
+  };
+
+  const handleCreateFolder = (parentPath: string, name: string) => {
+    if (activeKb.is_read_only) return;
+    const path = parentPath === "/" ? `/${name}` : `${parentPath}/${name}`;
+    if (folders.some((f) => f.kb_id === activeKbId && f.path === path)) return;
+    setFolders((prev) => [
+      ...prev,
+      { kb_id: activeKbId, path, name, parent_path: parentPath },
+    ]);
+    setFilter({ kind: "folder", path });
+    setShowWelcome(false);
+  };
+
+  const handleCreateNote = (targetKbId?: string) => {
+    const kbId = targetKbId ?? activeKbId;
+    const kb = kbs.find((k) => k.kb_id === kbId);
+    if (!kb || kb.is_read_only) return;
+    const folder =
+      !targetKbId && filter.kind === "folder" && filter.path ? filter.path : "/";
+    const tagIds = !targetKbId && filter.kind === "tag" ? [filter.tagId] : [];
+    const id = `note-${Date.now()}`;
+    const ts = nowStamp();
+    const newNote: NoteItem = {
+      kb_id: kbId,
+      note_id: id,
+      folder_path: folder,
+      title: "新建笔记",
+      format: "md",
+      updated_at: ts,
+      last_opened_at: ts,
+      tag_ids: tagIds,
+      dirty: true,
+      body: "# 新建笔记\n\n",
+    };
+    setNotes((prev) => [newNote, ...prev]);
+    setActiveKbId(kbId);
+    if (targetKbId || filter.kind === "trash") {
+      setFilter({ kind: "folder", path: "" });
+    }
+    setActiveNoteId(id);
+    setShowWelcome(false);
+  };
+
+  const handleMoveToTrash = () => {
+    if (!activeNote || activeKb.is_read_only || activeNote.is_deleted) return;
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.note_id === activeNote.note_id && n.kb_id === activeNote.kb_id
+          ? { ...n, is_deleted: true, dirty: true, updated_at: nowStamp() }
+          : n
+      )
+    );
+  };
+
+  const handleRestoreNote = () => {
+    if (!activeNote || activeKb.is_read_only || !activeNote.is_deleted) return;
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.note_id === activeNote.note_id && n.kb_id === activeNote.kb_id
+          ? { ...n, is_deleted: false, dirty: true, updated_at: nowStamp() }
+          : n
+      )
+    );
+  };
+
+  const handleBodyChange = (next: string) => {
+    if (!activeNote || isReadOnly) return;
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.note_id === activeNote.note_id && n.kb_id === activeNote.kb_id
+          ? { ...n, body: next, dirty: true, updated_at: nowStamp() }
+          : n
+      )
+    );
+  };
+
+  const handleConvertLegacyCopy = () => {
+    if (!activeNote || activeNote.format !== "html_legacy") return;
+    const textBody = activeNote.body
+      .replace(/<h1[^>]*>(.*?)<\/h1>/gi, "# $1\n\n")
+      .replace(/<p[^>]*>(.*?)<\/p>/gi, "$1\n\n")
+      .replace(/<[^>]+>/g, "")
+      .trim();
+    const ts = nowStamp();
+    const copy: NoteItem = {
+      kb_id: "personal-local",
+      note_id: `note-copy-${Date.now()}`,
+      folder_path: activeNote.folder_path,
+      title: `${activeNote.title}（Markdown 副本）`,
+      format: "md",
+      body: textBody,
+      tag_ids: [...activeNote.tag_ids],
+      updated_at: ts,
+      last_opened_at: ts,
+      dirty: true,
+    };
+    setNotes((prev) => [copy, ...prev]);
+    setActiveKbId("personal-local");
+    setFilter({ kind: "folder", path: copy.folder_path });
+    setActiveNoteId(copy.note_id);
+    setShowWelcome(false);
+  };
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">WizNote Next</div>
+
+        <button
+          type="button"
+          className={`nav-item home-entry ${showWelcome ? "active" : ""}`}
+          onClick={() => setShowWelcome(true)}
+        >
+          <span>首页 · 最近与未读</span>
+        </button>
+
+        <div className="sidebar-divider" />
+
+        <div className="section-label">知识库</div>
+        {kbs.map((kb) => (
+          <button
+            key={kb.kb_id}
+            className={`nav-item ${!showWelcome && kb.kb_id === activeKbId ? "active" : ""}`}
+            onClick={() => {
+              setActiveKbId(kb.kb_id);
+              setFilter({ kind: "folder", path: "" });
+              setShowWelcome(false);
+              const first = notes.find((n) => n.kb_id === kb.kb_id && !n.is_deleted);
+              if (first) setActiveNoteId(first.note_id);
+            }}
+          >
+            <span className="nav-item-text">{kb.name}</span>
+            {kb.is_read_only && <span className="badge-ro">只读</span>}
+          </button>
+        ))}
+
+        <div className="sidebar-divider" />
+
+        <div className="sidebar-scroll">
+          <FolderTree
+            folders={kbFolders}
+            notes={kbNotesActive}
+            activeFolderPath={!showWelcome && filter.kind === "folder" ? filter.path : "__none__"}
+            onSelectFolder={(path) => {
+              setFilter({ kind: "folder", path });
+              setShowWelcome(false);
+            }}
+            canCreateFolder={!activeKb.is_read_only}
+            onCreateFolder={handleCreateFolder}
+          />
+
+          <div className="sidebar-divider" />
+
+          <div className="section-label" style={{ marginBottom: 4 }}>
+            标签
+          </div>
+          <div className="tag-list">
+            {kbTags.map((tag) => {
+              const count = kbNotesActive.filter((n) =>
+                n.tag_ids.includes(tag.tag_id)
+              ).length;
+              const isActive = !showWelcome && filter.kind === "tag" && filter.tagId === tag.tag_id;
+              return (
+                <button
+                  key={tag.tag_id}
+                  type="button"
+                  className={`tree-row tag-row ${isActive ? "active" : ""}`}
+                  onClick={() => {
+                    setFilter({ kind: "tag", tagId: tag.tag_id });
+                    setShowWelcome(false);
+                  }}
+                >
+                  <span className="tree-chevron">#</span>
+                  <span className="tree-label">{tag.name}</span>
+                  <span className="tree-count">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="sidebar-divider" />
+
+          <button
+            type="button"
+            className={`tree-row tag-row ${!showWelcome && filter.kind === "trash" ? "active" : ""}`}
+            onClick={() => {
+              setFilter({ kind: "trash" });
+              setShowWelcome(false);
+            }}
+          >
+            <span className="tree-chevron">🗑</span>
+            <span className="tree-label">回收站</span>
+            <span className="tree-count">{kbNotesTrash.length}</span>
+          </button>
+        </div>
+
+        <div className="account-bar">
+          <div className="account-info">
+            <div className="account-user">{session.userId}</div>
+            <div className="account-server">{session.serverUrl}</div>
+          </div>
+          <button
+            type="button"
+            className="btn-account"
+            onClick={() => setShowLogin(true)}
+          >
+            {session.isOfflineDemo ? "登录" : "切换"}
+          </button>
+        </div>
+      </aside>
+
+      <section className="note-list-pane">
+        <div className="list-toolbar">
+          <div className="search-box">
+            <input
+              type="text"
+              placeholder="搜索标题 / 正文 / 目录…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
+          {!activeKb.is_read_only && (
+            <button
+              type="button"
+              className="btn-new-note"
+              title="新建笔记"
+              onClick={() => handleCreateNote()}
+            >
+              + 笔记
+            </button>
+          )}
+        </div>
+        <div className="active-folder-hint">
+          {activeKb.name} / {activeFilterLabel}
+        </div>
+        <div className="note-list">
+          {visibleNotes.map((note) => (
+            <button
+              key={note.note_id}
+              className={`note-card ${!showWelcome && activeNote?.note_id === note.note_id ? "active" : ""}`}
+              onClick={() => {
+                setActiveNoteId(note.note_id);
+                setShowWelcome(false);
+                markOpened(note.kb_id, note.note_id);
+              }}
+            >
+              <div className="note-title">
+                {note.title}
+                {!note.last_opened_at && !note.is_deleted && (
+                  <span className="badge-unread">未读</span>
+                )}
+                {note.format === "html_legacy" && <span className="badge-legacy">HTML</span>}
+              </div>
+              {note.tag_ids.length > 0 && (
+                <div className="note-tags-row">
+                  {note.tag_ids.map((tid) => {
+                    const t = kbTags.find((x) => x.tag_id === tid);
+                    return (
+                      <span key={tid} className="tag-chip">
+                        #{t?.name ?? tid}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="note-meta">
+                <span>{note.folder_path}</span>
+                <span>{note.updated_at}</span>
+              </div>
+            </button>
+          ))}
+          {visibleNotes.length === 0 && (
+            <div className="empty-state">当前视图没有匹配的笔记</div>
+          )}
+        </div>
+      </section>
+
+      <main className="editor-pane">
+        {showWelcome ? (
+          <WelcomeView
+            kbs={kbs}
+            notes={notes}
+            onOpenNote={handleOpenNote}
+            onCreatePersonalNote={() => handleCreateNote("personal-local")}
+          />
+        ) : (
+          <>
+            <header className="toolbar">
+              <div className="toolbar-title">
+                {activeNote?.title ?? "未选择笔记"}
+                {activeKb.is_read_only && <span className="badge-ro">群组只读</span>}
+              </div>
+              <div className="toolbar-actions">
+                {activeNote && !activeKb.is_read_only && !activeNote.is_deleted && (
+                  <button
+                    type="button"
+                    className="btn-toolbar-danger"
+                    onClick={handleMoveToTrash}
+                  >
+                    删除
+                  </button>
+                )}
+                <label className="breaks-toggle" title="关闭为严格 CommonMark；开启为单换行直接 <br>">
+                  <input
+                    type="checkbox"
+                    checked={breaks}
+                    onChange={(e) => setBreaks(e.target.checked)}
+                  />
+                  单换行换行（breaks）
+                </label>
+                <div className="mode-group">
+                  <button
+                    className={viewMode === "edit" ? "active" : ""}
+                    onClick={() => setViewMode("edit")}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    className={viewMode === "split" ? "active" : ""}
+                    onClick={() => setViewMode("split")}
+                  >
+                    分屏
+                  </button>
+                  <button
+                    className={viewMode === "preview" ? "active" : ""}
+                    onClick={() => setViewMode("preview")}
+                  >
+                    预览
+                  </button>
+                </div>
+              </div>
+            </header>
+
+            {activeNote?.is_deleted && (
+              <div className="trash-banner">
+                <span>该笔记位于回收站中，当前为只读预览。</span>
+                {!activeKb.is_read_only && (
+                  <button onClick={handleRestoreNote}>恢复到原目录</button>
+                )}
+              </div>
+            )}
+
+            {activeNote?.format === "html_legacy" && !activeNote.is_deleted && (
+              <div className="legacy-banner">
+                <span>历史 HTML 笔记默认只读，避免静默转换丢失原有排版。</span>
+                <button onClick={handleConvertLegacyCopy}>另存为 Markdown 副本</button>
+              </div>
+            )}
+
+            <div className={`workspace mode-${viewMode}`}>
+              {viewMode !== "preview" && activeNote && (
+                <div className="pane-editor">
+                  <CodeMirrorEditor
+                    value={activeNote.body}
+                    readOnly={isReadOnly}
+                    onChange={handleBodyChange}
+                  />
+                </div>
+              )}
+              {viewMode !== "edit" && activeNote && (
+                <div
+                  className="pane-preview markdown-body"
+                  dangerouslySetInnerHTML={{ __html: previewHtml }}
+                />
+              )}
+            </div>
+          </>
+        )}
+      </main>
+
+      {showLogin && (
+        <LoginModal
+          onLogin={handleLogin}
+          onCancel={() => setShowLogin(false)}
+          initialServerUrl={session.isOfflineDemo ? "" : session.serverUrl}
+        />
+      )}
+    </div>
+  );
+}

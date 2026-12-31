@@ -1,0 +1,27 @@
+[
+  {
+    "id": "soft-break-in-list",
+    "description": "Single newline inside list item: strict CommonMark collapses into space; breaks=true renders <br>",
+    "markdown": "* ci\n  http://172.16.0.99:8080/pa_lu/ci 转移到 http://172.16.0.99:8080/gpu-runtime/ci",
+    "expect_strict_contains": "ci http://172.16.0.99:8080/pa_lu/ci",
+    "expect_breaks_contains": "ci<br>"
+  },
+  {
+    "id": "nested-list-numbering",
+    "description": "Properly indented bullet sub-list preserves ordered list numbering 1, 2, 3",
+    "markdown": "1. gi环境部署，迁移\n   * ci\n   * soure\n1. 环境交付\n   1. ci gate 交付\n1. 文档更新。",
+    "expect_ordered_items": 3
+  },
+  {
+    "id": "gfm-task-list",
+    "description": "GFM task list checkboxes render cleanly",
+    "markdown": "- [x] 个人库同步\n- [ ] 群组库增量游标",
+    "expect_strict_contains": "type=\"checkbox\""
+  },
+  {
+    "id": "long-url-wrap",
+    "description": "Autolinked long URL must remain intact and styled with overflow-wrap: anywhere",
+    "markdown": "迁移地址：http://172.16.0.99:8080/gpu-runtime/cuda-runtime",
+    "expect_strict_contains": "http://172.16.0.99:8080/gpu-runtime/cuda-runtime"
+  }
+]

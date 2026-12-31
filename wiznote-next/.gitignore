@@ -1,0 +1,9 @@
+# Rust
+/target/
+# Frontend
+node_modules/
+apps/desktop/dist/
+apps/desktop/dist-ssr/
+*.local
+# OS
+.DS_Store
