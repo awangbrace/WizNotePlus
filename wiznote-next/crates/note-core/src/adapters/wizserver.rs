@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use reqwest::{Certificate, Client};
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
@@ -17,19 +18,27 @@ use crate::sync::SyncAdapter;
 /// - Read-only rule matches PC WizNotePlus: `!is_kb_owner && user_group >= 1000`.
 /// - Multi-stream cursors: `folder`, `tag`, `note`, `deleted`.
 pub struct WizServerAdapter {
-    client: Client,
+    client: RwLock<Client>,
 }
 
 impl WizServerAdapter {
     pub fn new(tls_ca_pem: Option<&str>) -> CoreResult<Self> {
+        Ok(Self {
+            client: RwLock::new(Self::build_client(tls_ca_pem)?),
+        })
+    }
+
+    fn build_client(tls_ca_pem: Option<&str>) -> CoreResult<Client> {
         let mut builder = Client::builder().use_rustls_tls();
         if let Some(pem) = tls_ca_pem {
             let cert = Certificate::from_pem(pem.as_bytes())?;
             builder = builder.add_root_certificate(cert);
         }
-        Ok(Self {
-            client: builder.build()?,
-        })
+        Ok(builder.build()?)
+    }
+
+    fn current_client(&self) -> Client {
+        self.client.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     #[inline]
@@ -61,15 +70,11 @@ impl WizServerAdapter {
 impl SyncAdapter for WizServerAdapter {
     async fn login(&self, req: LoginRequest) -> CoreResult<Session> {
         let base = Self::normalize_base(&req.server_url);
-        let client = if let Some(pem) = req.tls_ca_pem.as_deref() {
-            let cert = Certificate::from_pem(pem.as_bytes())?;
-            Client::builder()
-                .use_rustls_tls()
-                .add_root_certificate(cert)
-                .build()?
-        } else {
-            self.client.clone()
+        let custom_client = match req.tls_ca_pem.as_deref() {
+            Some(pem) if !pem.trim().is_empty() => Some(Self::build_client(Some(pem))?),
+            _ => None,
         };
+        let client = custom_client.clone().unwrap_or_else(|| self.current_client());
 
         let url = format!("{base}/as/user/login");
         let resp: serde_json::Value = client
@@ -112,6 +117,10 @@ impl SyncAdapter for WizServerAdapter {
             .unwrap_or(base)
             .to_string();
 
+        if let Some(c) = custom_client {
+            *self.client.write().unwrap_or_else(|e| e.into_inner()) = c;
+        }
+
         let account_id = format!("{}::{}", base.to_lowercase(), req.user_id.to_lowercase());
         Ok(Session {
             account_id,
@@ -144,7 +153,7 @@ impl SyncAdapter for WizServerAdapter {
         }];
         let url = Self::group_list_url(&session.server_url);
         let resp: serde_json::Value = self
-            .client
+            .current_client()
             .get(url)
             .header("X-Wiz-Token", &session.token)
             .send()
@@ -201,7 +210,7 @@ impl SyncAdapter for WizServerAdapter {
         // 1. Folders
         let folders_url = format!("{kb_base}/ks/category/all/{}", kb.kb_id);
         let folders_resp: serde_json::Value = self
-            .client
+            .current_client()
             .get(&folders_url)
             .header("X-Wiz-Token", &session.token)
             .send()
@@ -234,7 +243,7 @@ impl SyncAdapter for WizServerAdapter {
         // 2. Tags
         let tags_url = format!("{kb_base}/ks/tag/all/{}", kb.kb_id);
         let tags_resp: serde_json::Value = self
-            .client
+            .current_client()
             .get(&tags_url)
             .header("X-Wiz-Token", &session.token)
             .send()
@@ -269,7 +278,7 @@ impl SyncAdapter for WizServerAdapter {
             kb.kb_id
         );
         let notes_resp: serde_json::Value = self
-            .client
+            .current_client()
             .get(&notes_url)
             .header("X-Wiz-Token", &session.token)
             .send()
@@ -335,7 +344,7 @@ impl SyncAdapter for WizServerAdapter {
             kb.kb_id
         );
         let del_resp: serde_json::Value = self
-            .client
+            .current_client()
             .get(&del_url)
             .header("X-Wiz-Token", &session.token)
             .send()
