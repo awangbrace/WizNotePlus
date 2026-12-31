@@ -1,8 +1,22 @@
+use std::error::Error as StdError;
 use thiserror::Error;
+
+fn format_reqwest_chain(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !parts.iter().any(|p| p == &msg) {
+            parts.push(msg);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
 
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("network error: {0}")]
+    #[error("network error: {}", format_reqwest_chain(.0))]
     Network(#[from] reqwest::Error),
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),

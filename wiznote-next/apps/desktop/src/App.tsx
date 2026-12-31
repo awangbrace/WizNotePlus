@@ -14,6 +14,8 @@ import {
   fetchNote,
   fetchRevision,
   flushPendingOps,
+  getAppVersion,
+  getSavedSession,
   isTauriEnv,
   listFolders,
   listKbs,
@@ -22,12 +24,14 @@ import {
   listRevisions,
   listTags,
   loginAccount,
+  logoutAccount,
   markNoteOpenedRemote,
   restoreNoteRemote,
   retryPendingOp,
   saveNote,
   searchNotes,
   syncKb,
+  type AppVersionInfo,
   type FolderItem,
   type KnowledgeBase,
   type LoginPayload,
@@ -203,6 +207,8 @@ export function App() {
   const [revisionsLoading, setRevisionsLoading] = useState(false);
   const [selectedRevId, setSelectedRevId] = useState<string | null>(null);
   const [revPreviewBody, setRevPreviewBody] = useState("");
+  const [appVersion, setAppVersion] = useState<AppVersionInfo | null>(null);
+  const [showVersionModal, setShowVersionModal] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string>("");
   const [ftsHitIds, setFtsHitIds] = useState<Set<string> | null>(null);
   const saveTimersRef = useRef<Map<string, { timer: number; flush: () => void }>>(new Map());
@@ -309,7 +315,71 @@ export function App() {
     };
   }, [isConnected, activeKbId, searchQuery, filter.kind]);
 
+  const bootstrapConnectedSession = async (nextSession: SessionInfo) => {
+    setSession(nextSession);
+    setShowLogin(false);
+    setIsSyncing(true);
+    setSyncMessage("正在加载知识库…");
+    try {
+      const remoteKbs = await listKbs();
+      if (remoteKbs.length > 0) {
+        setKbs(remoteKbs);
+        const firstKb = remoteKbs[0].kb_id;
+        setActiveKbId(firstKb);
+        setFilter({ kind: "folder", path: "" });
+        const report = await syncKb(firstKb);
+        const loadedNotes = await refreshKbFromCore(firstKb);
+        setFolders((prev) => prev.filter((f) => f.kb_id === firstKb));
+        setTags((prev) => prev.filter((t) => t.kb_id === firstKb));
+        setNotes(loadedNotes);
+        if (loadedNotes.length > 0) {
+          const firstNoteId = loadedNotes[0].note_id;
+          setActiveNoteId(firstNoteId);
+          void fetchNote(firstKb, firstNoteId)
+            .then((fetched) => {
+              if (fetched) {
+                setNotes((prev) =>
+                  prev.map((n) =>
+                    n.kb_id === firstKb && n.note_id === firstNoteId ? fetched : n
+                  )
+                );
+              }
+            })
+            .catch(() => {});
+        }
+        setShowWelcome(loadedNotes.length === 0);
+        setSyncMessage(
+          report
+            ? `已登录并同步：${loadedNotes.length} 篇笔记`
+            : "已登录"
+        );
+      } else {
+        setKbs([]);
+        setFolders([]);
+        setTags([]);
+        setNotes([]);
+        setSyncMessage("已登录，但未返回知识库");
+      }
+    } catch (err) {
+      setSyncMessage(`初始同步失败：${typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误"}`);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   useEffect(() => {
+    void getAppVersion().then(setAppVersion).catch(() => {});
+    if (isTauriEnv()) {
+      void getSavedSession()
+        .then((saved) => {
+          if (saved && !saved.isOfflineDemo) {
+            void bootstrapConnectedSession(saved);
+          } else {
+            setShowLogin(true);
+          }
+        })
+        .catch(() => setShowLogin(true));
+    }
     return () => {
       for (const entry of saveTimersRef.current.values()) {
         window.clearTimeout(entry.timer);
@@ -397,51 +467,31 @@ export function App() {
 
   const handleLogin = async (payload: LoginPayload) => {
     const nextSession = await loginAccount(payload);
-    setSession(nextSession);
-    setShowLogin(false);
     if (!nextSession.isOfflineDemo && isTauriEnv()) {
-      setIsSyncing(true);
-      setSyncMessage("正在加载知识库…");
-      try {
-        const remoteKbs = await listKbs();
-        if (remoteKbs.length > 0) {
-          setKbs(remoteKbs);
-          const firstKb = remoteKbs[0].kb_id;
-          setActiveKbId(firstKb);
-          setFilter({ kind: "folder", path: "" });
-          const report = await syncKb(firstKb);
-          const loadedNotes = await refreshKbFromCore(firstKb);
-          setFolders((prev) => prev.filter((f) => f.kb_id === firstKb));
-          setTags((prev) => prev.filter((t) => t.kb_id === firstKb));
-          setNotes(loadedNotes);
-          if (loadedNotes.length > 0) {
-            const firstNoteId = loadedNotes[0].note_id;
-            setActiveNoteId(firstNoteId);
-            void fetchNote(firstKb, firstNoteId)
-              .then((fetched) => {
-                if (fetched) {
-                  setNotes((prev) =>
-                    prev.map((n) =>
-                      n.kb_id === firstKb && n.note_id === firstNoteId ? fetched : n
-                    )
-                  );
-                }
-              })
-              .catch(() => {});
-          }
-          setShowWelcome(loadedNotes.length === 0);
-          setSyncMessage(
-            report
-              ? `已登录并同步：${loadedNotes.length} 篇笔记`
-              : "已登录"
-          );
-        }
-      } catch (err) {
-        setSyncMessage(`初始同步失败：${typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误"}`);
-      } finally {
-        setIsSyncing(false);
-      }
+      await bootstrapConnectedSession(nextSession);
+    } else {
+      setSession(nextSession);
+      setShowLogin(false);
     }
+  };
+
+  const handleLogout = async () => {
+    await logoutAccount();
+    setSession({
+      accountId: "offline-preview",
+      serverUrl: "离线演示模式",
+      userId: "未登录（预览）",
+      isOfflineDemo: true,
+    });
+    setKbs(INITIAL_KBS);
+    setFolders(INITIAL_FOLDERS);
+    setTags(INITIAL_TAGS);
+    setNotes(INITIAL_NOTES);
+    setActiveKbId(INITIAL_KBS[0].kb_id);
+    setActiveNoteId(INITIAL_NOTES[0].note_id);
+    setPendingOpsCount(0);
+    setSyncMessage("已退出登录");
+    setShowLogin(true);
   };
 
   const handleCreateFolder = (parentPath: string, name: string) => {
@@ -629,7 +679,26 @@ export function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand">WizNote Next</div>
+        <div className="brand" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <span>WizNote Next</span>
+          <button
+            type="button"
+            title="点击查看版本与构建信息"
+            onClick={() => setShowVersionModal(true)}
+            style={{
+              fontSize: 11,
+              fontWeight: 500,
+              color: "#6b7280",
+              background: "#f3f4f6",
+              border: "1px solid #e5e7eb",
+              borderRadius: 999,
+              padding: "1px 7px",
+              cursor: "pointer",
+            }}
+          >
+            v{appVersion?.version ?? "0.1.0"}
+          </button>
+        </div>
 
         <button
           type="button"
@@ -731,13 +800,26 @@ export function App() {
             <div className="account-user">{session.userId}</div>
             <div className="account-server">{session.serverUrl}</div>
           </div>
-          <button
-            type="button"
-            className="btn-account"
-            onClick={() => setShowLogin(true)}
-          >
-            {session.isOfflineDemo ? "登录" : "切换"}
-          </button>
+          <div style={{ display: "flex", gap: 4 }}>
+            <button
+              type="button"
+              className="btn-account"
+              onClick={() => setShowLogin(true)}
+            >
+              {session.isOfflineDemo ? "登录" : "切换"}
+            </button>
+            {!session.isOfflineDemo && (
+              <button
+                type="button"
+                className="btn-account"
+                onClick={() => {
+                  void handleLogout();
+                }}
+              >
+                退出
+              </button>
+            )}
+          </div>
         </div>
       </aside>
 
@@ -1014,6 +1096,39 @@ export function App() {
         )}
       </main>
 
+      {showVersionModal && (
+        <div className="modal-backdrop" onClick={() => setShowVersionModal(false)}>
+          <div className="modal-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>关于 WizNote Next</h3>
+              <button type="button" className="btn-account" onClick={() => setShowVersionModal(false)}>
+                关闭
+              </button>
+            </div>
+            <div style={{ fontSize: 13, lineHeight: 1.9, color: "#374151" }}>
+              <div><strong>客户端版本：</strong>v{appVersion?.version ?? "0.1.0"}</div>
+              <div><strong>Git Commit：</strong><code>{appVersion?.gitHash ?? "unknown"}</code></div>
+              <div><strong>构建目标：</strong><code>{appVersion?.buildTarget ?? "unknown"}</code></div>
+              <div><strong>运行环境：</strong>{isTauriEnv() ? "Tauri 2 桌面端" : "浏览器预览"}</div>
+              <div><strong>当前账号：</strong>{session.userId}（{session.serverUrl}）</div>
+            </div>
+            <div className="modal-actions" style={{ marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  const info = `WizNote Next v${appVersion?.version ?? "0.1.0"} (${appVersion?.gitHash ?? "unknown"}, ${appVersion?.buildTarget ?? "unknown"})`;
+                  void navigator.clipboard?.writeText(info);
+                  setSyncMessage("已复制版本信息");
+                  setShowVersionModal(false);
+                }}
+              >
+                复制版本信息
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {showLogin && (
         <LoginModal
           onLogin={handleLogin}

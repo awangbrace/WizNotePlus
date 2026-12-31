@@ -61,6 +61,12 @@ export interface SessionInfo {
   isOfflineDemo: boolean;
 }
 
+export interface AppVersionInfo {
+  version: string;
+  gitHash: string;
+  buildTarget: string;
+}
+
 export interface SyncReport {
   kb_id: string;
   folders_updated: number;
@@ -156,6 +162,30 @@ function toNoteItem(raw: RawNoteRecord): NoteItem {
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function getAppVersion(): Promise<AppVersionInfo> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<AppVersionInfo>("get_app_version");
+  }
+  return {
+    version: "0.1.0-preview",
+    gitHash: "web",
+    buildTarget: "browser",
+  };
+}
+
+export async function getSavedSession(): Promise<SessionInfo | null> {
+  if (!isTauriEnv()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<SessionInfo | null>("get_saved_session");
+}
+
+export async function logoutAccount(): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("logout");
 }
 
 export async function loginAccount(payload: LoginPayload): Promise<SessionInfo> {

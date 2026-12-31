@@ -12,8 +12,25 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::{Manager, State};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSession {
+    session: note_core::models::Session,
+    tls_ca_pem: Option<String>,
+    trust_self_signed: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppVersionInfo {
+    version: String,
+    git_hash: String,
+    build_target: String,
+}
+
 struct AppState {
     core: NoteCoreFacade,
+    adapter: Arc<WizServerAdapter>,
+    session_file: std::path::PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,7 +55,35 @@ struct SessionInfo {
 }
 
 #[tauri::command]
+fn get_app_version() -> AppVersionInfo {
+    AppVersionInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        git_hash: option_env!("APP_GIT_HASH").unwrap_or("unknown").to_string(),
+        build_target: option_env!("APP_BUILD_TARGET").unwrap_or("unknown").to_string(),
+    }
+}
+
+#[tauri::command]
+fn get_saved_session(state: State<'_, AppState>) -> Option<SessionInfo> {
+    state.core.current_session().map(|session| SessionInfo {
+        account_id: session.account_id,
+        server_url: session.server_url,
+        user_id: session.user_id,
+        is_offline_demo: false,
+    })
+}
+
+#[tauri::command]
+fn logout(state: State<'_, AppState>) -> Result<(), String> {
+    state.core.logout();
+    let _ = std::fs::remove_file(&state.session_file);
+    Ok(())
+}
+
+#[tauri::command]
 async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionInfo, String> {
+    let tls_ca_pem = req.tls_ca_pem.clone();
+    let trust_self_signed = req.trust_self_signed;
     let session = state
         .core
         .login(LoginRequest {
@@ -47,10 +92,20 @@ async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionI
             password: req.password,
             tls_ca_pem: req.tls_ca_pem,
             tls_allow_fingerprint: req.tls_fingerprint,
-            trust_self_signed: req.trust_self_signed,
+            trust_self_signed,
         })
         .await
         .map_err(|e| e.to_string())?;
+    // Persist session token & TLS preference (never password) so restarts stay signed in.
+    // TODO: migrate token storage to OS credential manager (`keyring`) once added to Cargo.lock.
+    let persisted = PersistedSession {
+        session: session.clone(),
+        tls_ca_pem,
+        trust_self_signed,
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+        let _ = std::fs::write(&state.session_file, json);
+    }
     Ok(SessionInfo {
         account_id: session.account_id,
         server_url: session.server_url,
@@ -336,22 +391,39 @@ async fn sync_kb(state: State<'_, AppState>, kb_id: String) -> Result<SyncReport
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let db_path = match app.path().app_data_dir() {
+            let data_dir = match app.path().app_data_dir() {
                 Ok(dir) => {
                     let _ = std::fs::create_dir_all(&dir);
-                    dir.join("wiznote-next.db")
+                    dir
                 }
-                Err(_) => std::path::PathBuf::from("wiznote-next.db"),
+                Err(_) => std::path::PathBuf::from("."),
             };
+            let db_path = data_dir.join("wiznote-next.db");
+            let session_file = data_dir.join("session.json");
             let store = LocalStore::open(db_path).expect("failed to open sqlite db");
             let adapter =
                 Arc::new(WizServerAdapter::new(None).expect("failed to init WizServerAdapter"));
+            let core = NoteCoreFacade::new(store, adapter.clone());
+            if let Ok(raw) = std::fs::read_to_string(&session_file) {
+                if let Ok(persisted) = serde_json::from_str::<PersistedSession>(&raw) {
+                    let _ = adapter.configure_tls(
+                        persisted.tls_ca_pem.as_deref(),
+                        persisted.trust_self_signed,
+                    );
+                    core.restore_session(persisted.session);
+                }
+            }
             app.manage(AppState {
-                core: NoteCoreFacade::new(store, adapter),
+                core,
+                adapter,
+                session_file,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_version,
+            get_saved_session,
+            logout,
             login,
             get_capabilities,
             list_kbs,

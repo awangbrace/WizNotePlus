@@ -112,8 +112,16 @@ impl NoteCoreFacade {
         Ok(session)
     }
 
-    pub fn set_session_for_test(&self, session: Session) {
+    pub fn restore_session(&self, session: Session) {
         *self.session.write().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    }
+
+    pub fn logout(&self) {
+        *self.session.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn set_session_for_test(&self, session: Session) {
+        self.restore_session(session);
     }
 
     pub fn capabilities(&self) -> ServerCapabilities {

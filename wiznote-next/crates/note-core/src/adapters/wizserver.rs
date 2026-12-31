@@ -44,6 +44,13 @@ impl WizServerAdapter {
         self.client.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub fn configure_tls(&self, tls_ca_pem: Option<&str>, trust_self_signed: bool) -> CoreResult<()> {
+        let ca_pem = tls_ca_pem.map(str::trim).filter(|s| !s.is_empty());
+        let client = Self::build_client(ca_pem, trust_self_signed)?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
+        Ok(())
+    }
+
     #[inline]
     pub fn compute_read_only(is_kb_owner: bool, user_group: i32) -> bool {
         !is_kb_owner && user_group >= 1000
@@ -161,12 +168,17 @@ impl WizServerAdapter {
     fn ensure_wiz_ok(resp: &serde_json::Value, context: &str) -> CoreResult<()> {
         let code = resp.get("returnCode").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 200 {
-            let msg = resp
+            let raw_msg = resp
                 .get("returnMessage")
                 .and_then(|v| v.as_str())
-                .unwrap_or(context)
-                .to_string();
-            return Err(CoreError::Server { code, message: msg });
+                .map(str::trim)
+                .unwrap_or("");
+            let message = if raw_msg.is_empty() {
+                context.to_string()
+            } else {
+                format!("{context}: {raw_msg}")
+            };
+            return Err(CoreError::Server { code, message });
         }
         Ok(())
     }
@@ -238,11 +250,9 @@ impl SyncAdapter for WizServerAdapter {
             .and_then(|v| v.as_str())
             .ok_or_else(|| CoreError::Auth("missing kbGuid".to_string()))?
             .to_string();
-        let personal_kb_server = result
-            .get("kbServer")
-            .and_then(|v| v.as_str())
-            .unwrap_or(base)
-            .to_string();
+        // Always prefer the user-configured server_url for self-hosted Docker wizserver,
+        // because wizserver frequently returns an internal or plain http:// kbServer.
+        let personal_kb_server = base.to_string();
 
         if let Some(c) = custom_client {
             *self.client.write().unwrap_or_else(|e| e.into_inner()) = c;
@@ -307,11 +317,7 @@ impl SyncAdapter for WizServerAdapter {
                         .and_then(|v| v.as_str())
                         .unwrap_or("共享群组")
                         .to_string(),
-                    server_url: item
-                        .get("kbServer")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&session.personal_kb_server)
-                        .to_string(),
+                    server_url: session.personal_kb_server.clone(),
                     role_level: user_group,
                     is_read_only: Self::compute_read_only(is_owner, user_group),
                 });
@@ -402,86 +408,107 @@ impl SyncAdapter for WizServerAdapter {
             }
         }
 
-        // 3. Notes (incremental by version cursor, paginated)
+        // 3. Notes: iterate all categories (wizserver `/ks/note/list/category` is non-recursive)
         let page_size: usize = 100;
         let max_pages: usize = 50;
         let mut max_note_ver = note_cursor;
-        for page in 0..max_pages {
-            let start = page * page_size;
-            let notes_url = format!(
-                "{kb_base}/ks/note/list/category/{}?category=/&withAbstract=false&start={start}&count={page_size}&version={note_cursor}",
-                kb.kb_id
-            );
-            let notes_resp: serde_json::Value = self
-                .current_client()
-                .get(&notes_url)
-                .header("X-Wiz-Token", &session.token)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            Self::ensure_wiz_ok(&notes_resp, "pull_changes notes failed")?;
-            let Some(arr) = notes_resp.get("result").and_then(|v| v.as_array()) else {
-                break;
-            };
-            for item in arr {
-                let Some(note_id) = item.get("docGuid").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let ver = item.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-                if ver > max_note_ver {
-                    max_note_ver = ver;
-                }
-                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                let format = if title.to_lowercase().ends_with(".md") {
-                    NoteFormat::Md
-                } else {
-                    NoteFormat::HtmlLegacy
-                };
-                let tag_ids = item
-                    .get("tags")
-                    .and_then(|v| v.as_str())
-                    .map(|s| {
-                        s.split('*')
-                            .filter(|t| !t.is_empty())
-                            .map(|t| t.to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                batch.notes.push(NoteSummary {
-                    kb_id: kb.kb_id.clone(),
-                    note_id: note_id.to_string(),
-                    account_id: session.account_id.clone(),
-                    folder_path: Self::normalize_folder_path(
-                        item.get("category").and_then(|v| v.as_str()).unwrap_or("/"),
-                    ),
-                    title: title.to_string(),
-                    format,
-                    remote_version: ver.max(0) as u64,
-                    local_rev: 1,
-                    dirty: false,
-                    conflict_of: None,
-                    is_pinned: false,
-                    is_deleted: false,
-                    updated_at: item.get("modified").and_then(|v| v.as_i64()).unwrap_or(0),
-                    tag_ids,
-                });
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut categories: Vec<String> = Vec::new();
+        for f in &batch.folders {
+            let cat = Self::normalize_category(&f.path);
+            if !categories.iter().any(|c| c == &cat) {
+                categories.push(cat);
             }
-            if arr.len() < page_size {
-                break;
+        }
+        for category in categories {
+            for page in 0..max_pages {
+                let start = page * page_size;
+                let notes_url = format!("{kb_base}/ks/note/list/category/{}", kb.kb_id);
+                let notes_resp: serde_json::Value = self
+                    .current_client()
+                    .get(&notes_url)
+                    .header("X-Wiz-Token", &session.token)
+                    .query(&[
+                        ("category", category.as_str()),
+                        ("withAbstract", "false"),
+                        ("start", &start.to_string()),
+                        ("count", &page_size.to_string()),
+                        ("orderBy", "modified"),
+                        ("ascending", "desc"),
+                    ])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let ctx = format!("pull_changes notes ({category}) failed");
+                Self::ensure_wiz_ok(&notes_resp, &ctx)?;
+                let Some(arr) = notes_resp.get("result").and_then(|v| v.as_array()) else {
+                    break;
+                };
+                for item in arr {
+                    let Some(note_id) = item.get("docGuid").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if !seen_ids.insert(note_id.to_string()) {
+                        continue;
+                    }
+                    let ver = item.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if ver > max_note_ver {
+                        max_note_ver = ver;
+                    }
+                    let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let format = if title.to_lowercase().ends_with(".md") {
+                        NoteFormat::Md
+                    } else {
+                        NoteFormat::HtmlLegacy
+                    };
+                    let tag_ids = item
+                        .get("tags")
+                        .and_then(|v| v.as_str())
+                        .map(|s| {
+                            s.split('*')
+                                .filter(|t| !t.is_empty())
+                                .map(|t| t.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    batch.notes.push(NoteSummary {
+                        kb_id: kb.kb_id.clone(),
+                        note_id: note_id.to_string(),
+                        account_id: session.account_id.clone(),
+                        folder_path: Self::normalize_folder_path(
+                            item.get("category")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&category),
+                        ),
+                        title: title.to_string(),
+                        format,
+                        remote_version: ver.max(0) as u64,
+                        local_rev: 1,
+                        dirty: false,
+                        conflict_of: None,
+                        is_pinned: false,
+                        is_deleted: false,
+                        updated_at: item.get("modified").and_then(|v| v.as_i64()).unwrap_or(0),
+                        tag_ids,
+                    });
+                }
+                if arr.len() < page_size {
+                    break;
+                }
             }
         }
         batch
             .next_cursors
             .insert("note".to_string(), max_note_ver.to_string());
 
-        // 4. Deleted notes stream (paginated)
+        // 4. Deleted notes stream (version-paginated per WizKMServer.cpp `/ks/deleted/list/version/{kbGuid}`)
         let mut max_del_ver = deleted_cursor;
-        for page in 0..max_pages {
-            let start = page * page_size;
+        let mut next_del_cursor = deleted_cursor;
+        for _page in 0..max_pages {
             let del_url = format!(
-                "{kb_base}/ks/deleted/list/{}?start={start}&count={page_size}&version={deleted_cursor}",
+                "{kb_base}/ks/deleted/list/version/{}?version={next_del_cursor}&count={page_size}&pageSize={page_size}",
                 kb.kb_id
             );
             let del_resp: serde_json::Value = self
@@ -497,8 +524,12 @@ impl SyncAdapter for WizServerAdapter {
             let Some(arr) = del_resp.get("result").and_then(|v| v.as_array()) else {
                 break;
             };
+            let mut page_max_ver = next_del_cursor;
             for item in arr {
                 let ver = item.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                if ver > page_max_ver {
+                    page_max_ver = ver;
+                }
                 if ver > max_del_ver {
                     max_del_ver = ver;
                 }
@@ -506,9 +537,10 @@ impl SyncAdapter for WizServerAdapter {
                     batch.deleted_note_ids.push(id.to_string());
                 }
             }
-            if arr.len() < page_size {
+            if arr.len() < page_size || page_max_ver <= next_del_cursor {
                 break;
             }
+            next_del_cursor = page_max_ver + 1;
         }
         batch
             .next_cursors
