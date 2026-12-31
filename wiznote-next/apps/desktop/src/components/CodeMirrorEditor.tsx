@@ -9,17 +9,21 @@ interface CodeMirrorEditorProps {
   value: string;
   readOnly: boolean;
   onChange: (next: string) => void;
+  onUploadImage?: (file: File) => void;
 }
 
 export function CodeMirrorEditor({
   value,
   readOnly,
   onChange,
+  onUploadImage,
 }: CodeMirrorEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
+  const onUploadImageRef = useRef(onUploadImage);
   onChangeRef.current = onChange;
+  onUploadImageRef.current = onUploadImage;
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -31,6 +35,41 @@ export function CodeMirrorEditor({
         EditorView.lineWrapping,
         EditorState.readOnly.of(readOnly),
         keymap.of([]),
+        EditorView.domEventHandlers({
+          paste(event) {
+            if (readOnly || !onUploadImageRef.current) return false;
+            const items = event.clipboardData?.items;
+            if (!items) return false;
+            for (const item of Array.from(items)) {
+              if (item.type.startsWith("image/")) {
+                const file = item.getAsFile();
+                if (file) {
+                  event.preventDefault();
+                  onUploadImageRef.current(file);
+                  return true;
+                }
+              }
+            }
+            return false;
+          },
+          drop(event) {
+            if (readOnly || !onUploadImageRef.current) return false;
+            const files = event.dataTransfer?.files;
+            if (!files || files.length === 0) return false;
+            let handled = false;
+            for (const file of Array.from(files)) {
+              if (file.type.startsWith("image/")) {
+                onUploadImageRef.current(file);
+                handled = true;
+              }
+            }
+            if (handled) {
+              event.preventDefault();
+              return true;
+            }
+            return false;
+          },
+        }),
         EditorView.updateListener.of((update) => {
           if (
             update.docChanged &&

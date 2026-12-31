@@ -97,7 +97,7 @@ impl WizServerAdapter {
     /// Returns true when a Markdown note body is wrapped in a WizNote HTML document shell
     /// (`<!doctype html>`, `<html`, `<body`, or a `<pre>...</pre>` wrapper).
     pub fn looks_like_wiz_html(raw: &str) -> bool {
-        let trimmed = raw.trim_start();
+        let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
         let lower = trimmed.to_ascii_lowercase();
         lower.starts_with("<!doctype html")
             || lower.starts_with("<html")
@@ -119,6 +119,7 @@ impl WizServerAdapter {
         if raw_html.trim().is_empty() {
             return String::new();
         }
+        let raw_html = raw_html.trim_start_matches('\u{feff}');
         if !Self::looks_like_wiz_html(raw_html) {
             return raw_html.to_string();
         }

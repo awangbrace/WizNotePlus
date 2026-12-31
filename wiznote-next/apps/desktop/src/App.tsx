@@ -2,14 +2,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
 import { FolderTree } from "./components/FolderTree";
 import { LoginModal } from "./components/LoginModal";
+import { MarkdownToolbar } from "./components/MarkdownToolbar";
 import { PendingOpsModal } from "./components/PendingOpsModal";
 import { RevisionsModal } from "./components/RevisionsModal";
 import { WelcomeView } from "./components/WelcomeView";
-import { extractToc, renderMarkdown, sanitizeLegacyHtml } from "./markdown/renderer";
+import { extractToc, extractWizMarkdownIfHtml, renderMarkdown, sanitizeLegacyHtml, toggleTaskCheckboxAtIndex } from "./markdown/renderer";
 import {
   convertLegacyCopyRemote,
   createFolderRemote,
+  deleteFolderRemote,
   deleteNoteRemote,
+  deleteTagRemote,
+  downloadResource,
+  renameFolderRemote,
   discardPendingOp,
   fetchNote,
   fetchRevision,
@@ -31,6 +36,8 @@ import {
   saveNote,
   searchNotes,
   syncKb,
+  uploadResource,
+  upsertTagRemote,
   type AppVersionInfo,
   type FolderItem,
   type KnowledgeBase,
@@ -195,6 +202,38 @@ export function App() {
   const [filter, setFilter] = useState<NavFilter>({ kind: "folder", path: "" });
   const [activeNoteId, setActiveNoteId] = useState<string>(INITIAL_NOTES[0].note_id);
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [sortBy, setSortBy] = useState<"updated" | "title">("updated");
+  const [pinnedKeys, setPinnedKeys] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem("wiznote_next_pinned_notes");
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+  const [titleDraft, setTitleDraft] = useState<string>("");
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("wiznote_next_theme") === "dark";
+    } catch {
+      return false;
+    }
+  });
+  const [previewFontSize, setPreviewFontSize] = useState<number>(() => {
+    try {
+      const v = Number(window.localStorage.getItem("wiznote_next_font_size") || "15");
+      return Number.isFinite(v) ? Math.min(22, Math.max(12, v)) : 15;
+    } catch {
+      return 15;
+    }
+  });
+  const [showQuickOpen, setShowQuickOpen] = useState<boolean>(false);
+  const [quickOpenQuery, setQuickOpenQuery] = useState<string>("");
+  const [authExpired, setAuthExpired] = useState<boolean>(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const [resolvedResUrls, setResolvedResUrls] = useState<Record<string, string>>({});
+  const fetchingResRef = useRef<Set<string>>(new Set());
   const [breaks, setBreaks] = useState<boolean>(true);
   const [viewMode, setViewMode] = useState<"split" | "edit" | "preview">("split");
   const [isSyncing, setIsSyncing] = useState(false);
@@ -257,8 +296,16 @@ export function App() {
         n.body.toLowerCase().includes(q) ||
         n.folder_path.toLowerCase().includes(q)
       );
+    }).sort((a, b) => {
+      const ap = pinnedKeys.has(`${a.kb_id}:${a.note_id}`) ? 1 : 0;
+      const bp = pinnedKeys.has(`${b.kb_id}:${b.note_id}`) ? 1 : 0;
+      if (ap !== bp) return bp - ap;
+      if (sortBy === "title") {
+        return a.title.localeCompare(b.title, "zh-CN");
+      }
+      return (b.updated_at || "").localeCompare(a.updated_at || "");
     });
-  }, [kbNotesActive, kbNotesTrash, filter, searchQuery, isConnected, ftsHitIds]);
+  }, [kbNotesActive, kbNotesTrash, filter, searchQuery, isConnected, ftsHitIds, sortBy, pinnedKeys]);
 
   const activeNote =
     visibleNotes.find((n) => n.note_id === activeNoteId) ?? visibleNotes[0];
@@ -279,8 +326,116 @@ export function App() {
 
   const tocItems = useMemo(() => {
     if (!activeNote || activeNote.format !== "md") return [];
-    return extractToc(activeNote.body);
+    return extractToc(extractWizMarkdownIfHtml(activeNote.body));
   }, [activeNote]);
+
+  useEffect(() => {
+    setTitleDraft(activeNote?.title ?? "");
+  }, [activeNote?.kb_id, activeNote?.note_id, activeNote?.title]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", darkMode ? "dark" : "light");
+    try {
+      window.localStorage.setItem("wiznote_next_theme", darkMode ? "dark" : "light");
+    } catch {
+      // ignore
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("wiznote_next_font_size", String(previewFontSize));
+    } catch {
+      // ignore
+    }
+  }, [previewFontSize]);
+
+  useEffect(() => {
+    if (!isConnected) return;
+    const id = window.setInterval(() => {
+      if (!isSyncing) {
+        void handleSyncActiveKb();
+      }
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isConnected, activeKbId, isSyncing]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "s") {
+        e.preventDefault();
+        if (isConnected) {
+          void handleSyncActiveKb();
+        } else {
+          setSyncMessage("已保存到本地");
+        }
+      } else if (key === "k" || (key === "p" && !e.shiftKey)) {
+        e.preventDefault();
+        setShowQuickOpen(true);
+        setQuickOpenQuery("");
+      } else if (key === "f" && e.shiftKey) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === "/") {
+        e.preventDefault();
+        setViewMode((prev) =>
+          prev === "edit" ? "split" : prev === "split" ? "preview" : "edit"
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isConnected, activeKbId]);
+
+  useEffect(() => {
+    if (!isConnected || !activeNote || !previewHtml) return;
+    const matches = Array.from(previewHtml.matchAll(/index_files\/([^"')\s?#<>]+)/gi));
+    const names = Array.from(new Set(matches.map((m) => m[1]).filter(Boolean)));
+    for (const name of names) {
+      const key = `${activeNote.kb_id}:${activeNote.note_id}:${name}`;
+      if (resolvedResUrls[key] || fetchingResRef.current.has(key)) continue;
+      fetchingResRef.current.add(key);
+      void downloadResource(activeNote.kb_id, activeNote.note_id, decodeURIComponent(name))
+        .then((bytes) => {
+          const ext = name.split(".").pop()?.toLowerCase() ?? "";
+          const mime =
+            ext === "jpg" || ext === "jpeg"
+              ? "image/jpeg"
+              : ext === "gif"
+                ? "image/gif"
+                : ext === "webp"
+                  ? "image/webp"
+                  : ext === "svg"
+                    ? "image/svg+xml"
+                    : "image/png";
+          const blob = new Blob([new Uint8Array(bytes)], { type: mime });
+          const url = URL.createObjectURL(blob);
+          setResolvedResUrls((prev) => ({ ...prev, [key]: url }));
+        })
+        .catch(() => {
+          // leave unresolved image silently if remote missing
+        })
+        .finally(() => {
+          fetchingResRef.current.delete(key);
+        });
+    }
+  }, [isConnected, activeNote, previewHtml, resolvedResUrls]);
+
+  const renderedPreviewHtml = useMemo(() => {
+    if (!activeNote || !previewHtml) return previewHtml;
+    return previewHtml.replace(
+      /index_files\/([^"')\s?#<>]+)/gi,
+      (full, name) => {
+        const key = `${activeNote.kb_id}:${activeNote.note_id}:${name}`;
+        return resolvedResUrls[key] ?? full;
+      }
+    );
+  }, [activeNote, previewHtml, resolvedResUrls]);
 
   const activeFilterLabel = useMemo(() => {
     if (filter.kind === "trash") return "回收站";
@@ -361,7 +516,9 @@ export function App() {
         setSyncMessage("已登录，但未返回知识库");
       }
     } catch (err) {
-      setSyncMessage(`初始同步失败：${typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误"}`);
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误";
+      if (/\b301\b|invalid token|not logged in/i.test(msg)) setAuthExpired(true);
+      setSyncMessage(`初始同步失败：${msg}`);
     } finally {
       setIsSyncing(false);
     }
@@ -492,6 +649,404 @@ export function App() {
     setPendingOpsCount(0);
     setSyncMessage("已退出登录");
     setShowLogin(true);
+  };
+
+  const persistNoteMeta = (next: NoteItem) => {
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.kb_id === next.kb_id && n.note_id === next.note_id ? next : n
+      )
+    );
+    if (isConnected) {
+      void saveNote({
+        kb_id: next.kb_id,
+        note_id: next.note_id,
+        folder_path: next.folder_path,
+        title: next.title,
+        body: next.body,
+        tag_ids: next.tag_ids,
+      })
+        .then((saved) => {
+          if (saved) {
+            setNotes((prev) =>
+              prev.map((n) =>
+                n.kb_id === saved.kb_id && n.note_id === saved.note_id ? saved : n
+              )
+            );
+          }
+          setSyncMessage("已保存（待同步）");
+        })
+        .catch((err) => setSyncMessage(`保存失败：${String(err)}`));
+    }
+  };
+
+  const handleRenameNoteTitle = (rawTitle: string) => {
+    if (!activeNote || isReadOnly) return;
+    const clean = rawTitle.trim();
+    if (!clean || clean === activeNote.title) {
+      setTitleDraft(activeNote.title);
+      return;
+    }
+    persistNoteMeta({ ...activeNote, title: clean, dirty: true });
+  };
+
+  const handleMoveNoteFolder = (newFolderPath: string) => {
+    if (!activeNote || isReadOnly || newFolderPath === activeNote.folder_path) return;
+    persistNoteMeta({ ...activeNote, folder_path: newFolderPath, dirty: true });
+  };
+
+  const handleTogglePin = () => {
+    if (!activeNote) return;
+    const key = `${activeNote.kb_id}:${activeNote.note_id}`;
+    setPinnedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      try {
+        window.localStorage.setItem(
+          "wiznote_next_pinned_notes",
+          JSON.stringify(Array.from(next))
+        );
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleRenameFolder = (oldPath: string, newPath: string) => {
+    if (activeKb.is_read_only) return;
+    setFolders((prev) =>
+      prev.map((f) => {
+        if (f.kb_id !== activeKbId) return f;
+        if (f.path === oldPath) return { ...f, path: newPath };
+        if (f.path.startsWith(`${oldPath}/`)) {
+          return { ...f, path: newPath + f.path.slice(oldPath.length) };
+        }
+        return f;
+      })
+    );
+    setNotes((prev) =>
+      prev.map((n) => {
+        if (n.kb_id !== activeKbId) return n;
+        if (n.folder_path === oldPath) return { ...n, folder_path: newPath };
+        if (n.folder_path.startsWith(`${oldPath}/`)) {
+          return { ...n, folder_path: newPath + n.folder_path.slice(oldPath.length) };
+        }
+        return n;
+      })
+    );
+    if (filter.kind === "folder" && (filter.path === oldPath || filter.path.startsWith(`${oldPath}/`))) {
+      setFilter({ kind: "folder", path: newPath + filter.path.slice(oldPath.length) });
+    }
+    if (isConnected) {
+      void renameFolderRemote(activeKbId, oldPath, newPath)
+        .then(() => setSyncMessage(`已重命名目录：${newPath}`))
+        .catch((err) => setSyncMessage(`重命名目录失败：${String(err)}`));
+    }
+  };
+
+  const handleDeleteFolder = (path: string) => {
+    if (activeKb.is_read_only) return;
+    setFolders((prev) =>
+      prev.filter(
+        (f) => f.kb_id !== activeKbId || (f.path !== path && !f.path.startsWith(`${path}/`))
+      )
+    );
+    if (filter.kind === "folder" && (filter.path === path || filter.path.startsWith(`${path}/`))) {
+      setFilter({ kind: "folder", path: "" });
+    }
+    if (isConnected) {
+      void deleteFolderRemote(activeKbId, path)
+        .then(() => setSyncMessage(`已删除目录：${path}`))
+        .catch((err) => setSyncMessage(`删除目录失败：${String(err)}`));
+    }
+  };
+
+  const handleCreateTag = () => {
+    if (activeKb.is_read_only) return;
+    const name = window.prompt("新建标签名称：")?.trim();
+    if (!name) return;
+    if (isConnected) {
+      void upsertTagRemote(activeKbId, { name })
+        .then((created) => {
+          if (created) {
+            setTags((prev) => [...prev, created]);
+            setSyncMessage(`已新建标签：#${created.name}`);
+          }
+        })
+        .catch((err) => setSyncMessage(`新建标签失败：${String(err)}`));
+    } else {
+      const tag: TagItem = { kb_id: activeKbId, tag_id: `tag-${Date.now()}`, name };
+      setTags((prev) => [...prev, tag]);
+    }
+  };
+
+  const handleDeleteTag = (tagId: string, name: string) => {
+    if (activeKb.is_read_only) return;
+    if (!window.confirm(`确定删除标签「#${name}」吗？`)) return;
+    setTags((prev) => prev.filter((t) => !(t.kb_id === activeKbId && t.tag_id === tagId)));
+    setNotes((prev) =>
+      prev.map((n) =>
+        n.kb_id === activeKbId
+          ? { ...n, tag_ids: n.tag_ids.filter((id) => id !== tagId) }
+          : n
+      )
+    );
+    if (filter.kind === "tag" && filter.tagId === tagId) {
+      setFilter({ kind: "folder", path: "" });
+    }
+    if (isConnected) {
+      void deleteTagRemote(activeKbId, tagId)
+        .then(() => setSyncMessage(`已删除标签：#${name}`))
+        .catch((err) => setSyncMessage(`删除标签失败：${String(err)}`));
+    }
+  };
+
+  const handleAddTagToNote = (tagId: string) => {
+    if (!activeNote || isReadOnly || !tagId || activeNote.tag_ids.includes(tagId)) return;
+    persistNoteMeta({
+      ...activeNote,
+      tag_ids: [...activeNote.tag_ids, tagId],
+      dirty: true,
+    });
+  };
+
+  const handleRemoveTagFromNote = (tagId: string) => {
+    if (!activeNote || isReadOnly) return;
+    persistNoteMeta({
+      ...activeNote,
+      tag_ids: activeNote.tag_ids.filter((id) => id !== tagId),
+      dirty: true,
+    });
+  };
+
+  const handleUploadImageFile = (file: File) => {
+    if (!activeNote || isReadOnly) return;
+    const rawExt = (file.name.split(".").pop() || file.type.split("/")[1] || "png")
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    const ext = rawExt === "jpeg" ? "jpg" : rawExt || "png";
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const rand = Math.random().toString(16).slice(2, 8);
+    const filename = `img_${ts}_${rand}.${ext}`;
+    const mimeType = file.type || `image/${ext === "jpg" ? "jpeg" : ext}`;
+
+    const insertRef = (name: string) => {
+      const mdImg = `\n![${name}](index_files/${name})\n`;
+      handleBodyChange(activeNote.body + mdImg);
+    };
+
+    const localBlobUrl = URL.createObjectURL(file);
+    setResolvedResUrls((prev) => ({
+      ...prev,
+      [`${activeNote.kb_id}:${activeNote.note_id}:${filename}`]: localBlobUrl,
+    }));
+
+    if (!isConnected) {
+      insertRef(filename);
+      setSyncMessage(`已插入本地图片：${filename}`);
+      return;
+    }
+
+    void file.arrayBuffer().then((buf) => {
+      const bytes = Array.from(new Uint8Array(buf));
+      return uploadResource(activeNote.kb_id, activeNote.note_id, filename, mimeType, bytes);
+    })
+      .then((res) => {
+        const finalName = res?.name || filename;
+        if (finalName !== filename) {
+          setResolvedResUrls((prev) => ({
+            ...prev,
+            [`${activeNote.kb_id}:${activeNote.note_id}:${finalName}`]: localBlobUrl,
+          }));
+        }
+        insertRef(finalName);
+        setSyncMessage(`图片已上传：${finalName}`);
+      })
+      .catch((err) => setSyncMessage(`图片上传失败：${String(err)}`));
+  };
+
+  const activeAttachments = useMemo(() => {
+    if (!activeNote) return [] as string[];
+    const matches = Array.from(activeNote.body.matchAll(/index_files\/([^"')\s?#<>]+)/gi));
+    const names = Array.from(new Set(matches.map((m) => m[1]).filter(Boolean)));
+    return names.filter((name) => !/\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(name));
+  }, [activeNote]);
+
+  const handleUploadAttachmentFile = (file: File) => {
+    if (!activeNote || isReadOnly) return;
+    const safeBase = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const filename = safeBase || `att_${Date.now()}.bin`;
+    const mimeType = file.type || "application/octet-stream";
+    const insertLink = (name: string) => {
+      handleBodyChange(`${activeNote.body}\n[${file.name}](index_files/${name})\n`);
+    };
+    if (!isConnected) {
+      insertLink(filename);
+      setSyncMessage(`已插入本地附件链接：${filename}`);
+      return;
+    }
+    void file.arrayBuffer()
+      .then((buf) => uploadResource(activeNote.kb_id, activeNote.note_id, filename, mimeType, Array.from(new Uint8Array(buf))))
+      .then((res) => {
+        insertLink(res?.name || filename);
+        setSyncMessage(`附件已上传：${res?.name || filename}`);
+      })
+      .catch((err) => setSyncMessage(`附件上传失败：${String(err)}`));
+  };
+
+  const handleDownloadAttachment = (name: string) => {
+    if (!activeNote || !isConnected) {
+      setSyncMessage("离线模式无法下载远端附件");
+      return;
+    }
+    void downloadResource(activeNote.kb_id, activeNote.note_id, decodeURIComponent(name))
+      .then((bytes) => {
+        const blob = new Blob([new Uint8Array(bytes)]);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = decodeURIComponent(name);
+        a.click();
+        URL.revokeObjectURL(url);
+      })
+      .catch((err) => setSyncMessage(`下载附件失败：${String(err)}`));
+  };
+
+  const handleInsertSnippet = (before: string, after = "", placeholder = "") => {
+    if (!activeNote || isReadOnly) return;
+    handleBodyChange(`${activeNote.body}${before}${placeholder}${after}`);
+  };
+
+  const handleImportMarkdownFile = (file: File) => {
+    if (activeKb.is_read_only) return;
+    void file.text().then((text) => {
+      const title = file.name.endsWith(".md") ? file.name : `${file.name.replace(/\.[^.]+$/, "")}.md`;
+      const targetFolder = filter.kind === "folder" && filter.path ? filter.path : "/";
+      const tempId = `local-${Date.now()}`;
+      const newNote: NoteItem = {
+        kb_id: activeKbId,
+        note_id: tempId,
+        folder_path: targetFolder,
+        title,
+        format: "md",
+        body: text,
+        updated_at: new Date().toISOString().slice(0, 16).replace("T", " "),
+        last_opened_at: new Date().toISOString().slice(0, 16).replace("T", " "),
+        dirty: true,
+        tag_ids: [],
+      };
+      setNotes((prev) => [newNote, ...prev]);
+      setActiveNoteId(tempId);
+      setShowWelcome(false);
+      if (isConnected) {
+        void saveNote({
+          kb_id: activeKbId,
+          folder_path: targetFolder,
+          title,
+          body: text,
+          tag_ids: [],
+        }).then((saved) => {
+          if (saved) {
+            setNotes((prev) => prev.map((n) => (n.note_id === tempId ? saved : n)));
+            setActiveNoteId(saved.note_id);
+          }
+          setSyncMessage(`已导入：${title}`);
+        });
+      } else {
+        setSyncMessage(`已导入（离线）：${title}`);
+      }
+    });
+  };
+
+  const handleExportMarkdown = () => {
+    if (!activeNote) return;
+    const filename = activeNote.title.endsWith(".md") ? activeNote.title : `${activeNote.title}.md`;
+    const blob = new Blob([activeNote.body], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportHtml = () => {
+    if (!activeNote) return;
+    const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${activeNote.title}</title><style>body{max-width:820px;margin:32px auto;padding:0 20px;font-family:system-ui,-apple-system,sans-serif;line-height:1.7;color:#1f2937;}pre{background:#f3f4f6;padding:12px;border-radius:8px;overflow:auto;}code{font-family:ui-monospace,Consolas,monospace;}table{border-collapse:collapse;width:100%;}th,td{border:1px solid #d1d5db;padding:6px 10px;}img{max-width:100%;}</style></head><body>${renderedPreviewHtml}</body></html>`;
+    const blob = new Blob([htmlDoc], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${activeNote.title.replace(/\.md$/i, "")}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePurgeTrashedNote = (note: NoteItem) => {
+    if (!window.confirm(`确定彻底清除「${note.title}」吗？此操作将从本地列表移除。`)) return;
+    setNotes((prev) => prev.filter((n) => !(n.kb_id === note.kb_id && n.note_id === note.note_id)));
+    if (isConnected) {
+      void deleteNoteRemote(note.kb_id, note.note_id).catch(() => {});
+    }
+    setSyncMessage(`已彻底移除：${note.title}`);
+  };
+
+  const handleEmptyTrash = () => {
+    if (kbNotesTrash.length === 0) return;
+    if (!window.confirm(`确定清空回收站（共 ${kbNotesTrash.length} 篇）吗？`)) return;
+    const ids = new Set(kbNotesTrash.map((n) => `${n.kb_id}:${n.note_id}`));
+    setNotes((prev) => prev.filter((n) => !ids.has(`${n.kb_id}:${n.note_id}`)));
+    if (isConnected) {
+      for (const n of kbNotesTrash) {
+        void deleteNoteRemote(n.kb_id, n.note_id).catch(() => {});
+      }
+    }
+    setSyncMessage("回收站已清空");
+  };
+
+  const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    // 1. Interactive task checkbox toggle write-back
+    if (target.tagName === "INPUT" && target.getAttribute("type") === "checkbox") {
+      const idxAttr = target.getAttribute("data-task-index");
+      if (idxAttr !== null && activeNote && !isReadOnly && activeNote.format === "md") {
+        const idx = Number(idxAttr);
+        if (Number.isFinite(idx)) {
+          handleBodyChange(toggleTaskCheckboxAtIndex(activeNote.body, idx));
+        }
+      }
+      return;
+    }
+    // 2. Internal wikilink / wiz:// jump
+    const anchorEl = target.closest("a");
+    if (!anchorEl) return;
+    const wikiAttr = anchorEl.getAttribute("data-wikilink");
+    const href = anchorEl.getAttribute("href") || "";
+    let matchNote: NoteItem | undefined;
+    if (wikiAttr) {
+      e.preventDefault();
+      const titleKey = decodeURIComponent(wikiAttr).toLowerCase().replace(/\.md$/i, "");
+      matchNote = notes.find(
+        (n) => !n.is_deleted && n.title.toLowerCase().replace(/\.md$/i, "") === titleKey
+      );
+    } else if (href.toLowerCase().startsWith("wiz://open_document")) {
+      e.preventDefault();
+      const m = /[?&]guid=([^&]+)/i.exec(href);
+      if (m) {
+        const guid = decodeURIComponent(m[1]);
+        matchNote = notes.find((n) => n.note_id === guid);
+      }
+    }
+    if (matchNote) {
+      void handleOpenNote(matchNote.kb_id, matchNote.note_id);
+      setShowWelcome(false);
+    } else if (wikiAttr || href.toLowerCase().startsWith("wiz://")) {
+      setSyncMessage(`未找到目标笔记：${wikiAttr ? decodeURIComponent(wikiAttr) : href}`);
+    }
   };
 
   const handleCreateFolder = (parentPath: string, name: string) => {
@@ -745,17 +1300,33 @@ export function App() {
             onSelectFolder={(path) => {
               setFilter({ kind: "folder", path });
               setShowWelcome(false);
+              setSearchQuery("");
             }}
             canCreateFolder={!activeKb.is_read_only}
             onCreateFolder={handleCreateFolder}
+            onRenameFolder={handleRenameFolder}
+            onDeleteFolder={handleDeleteFolder}
           />
 
           <div className="sidebar-divider" />
 
-          <div className="section-label" style={{ marginBottom: 4 }}>
-            标签
+          <div className="section-header-row">
+            <span className="section-label">标签</span>
+            {!activeKb.is_read_only && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="新建标签"
+                onClick={handleCreateTag}
+              >
+                +
+              </button>
+            )}
           </div>
           <div className="tag-list">
+            {kbTags.length === 0 && (
+              <div className="sidebar-empty-hint">暂无标签</div>
+            )}
             {kbTags.map((tag) => {
               const count = kbNotesActive.filter((n) =>
                 n.tag_ids.includes(tag.tag_id)
@@ -769,10 +1340,22 @@ export function App() {
                   onClick={() => {
                     setFilter({ kind: "tag", tagId: tag.tag_id });
                     setShowWelcome(false);
+                    setSearchQuery("");
                   }}
                 >
                   <span className="tree-chevron">#</span>
                   <span className="tree-label">{tag.name}</span>
+                  {!activeKb.is_read_only && (
+                    <span
+                      className="tree-hover-actions"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteTag(tag.tag_id, tag.name);
+                      }}
+                    >
+                      <span className="tree-mini-btn danger" title="删除标签">×</span>
+                    </span>
+                  )}
                   <span className="tree-count">{count}</span>
                 </button>
               );
@@ -787,6 +1370,7 @@ export function App() {
             onClick={() => {
               setFilter({ kind: "trash" });
               setShowWelcome(false);
+              setSearchQuery("");
             }}
           >
             <span className="tree-chevron">🗑</span>
@@ -797,10 +1381,10 @@ export function App() {
 
         <div className="account-bar">
           <div className="account-info">
-            <div className="account-user">{session.userId}</div>
-            <div className="account-server">{session.serverUrl}</div>
+            <div className="account-user" title={session.userId}>{session.userId}</div>
+            <div className="account-server" title={session.serverUrl}>{session.serverUrl}</div>
           </div>
-          <div style={{ display: "flex", gap: 4 }}>
+          <div className="account-actions">
             <button
               type="button"
               className="btn-account"
@@ -828,10 +1412,21 @@ export function App() {
           <div className="search-box">
             <input
               type="text"
+              ref={searchInputRef}
               placeholder="搜索标题 / 正文 / 目录…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
+            {searchQuery && (
+              <button
+                type="button"
+                className="search-clear-btn"
+                title="清除搜索"
+                onClick={() => setSearchQuery("")}
+              >
+                ×
+              </button>
+            )}
           </div>
           {!activeKb.is_read_only && (
             <button
@@ -841,6 +1436,38 @@ export function App() {
               onClick={() => handleCreateNote()}
             >
               + 笔记
+            </button>
+          )}
+          {!activeKb.is_read_only && filter.kind !== "trash" && (
+            <>
+              <button
+                type="button"
+                className="btn-account"
+                title="导入本地 Markdown"
+                onClick={() => importInputRef.current?.click()}
+              >
+                导入
+              </button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".md,.markdown,.txt"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleImportMarkdownFile(f);
+                  e.target.value = "";
+                }}
+              />
+            </>
+          )}
+          {filter.kind === "trash" && kbNotesTrash.length > 0 && (
+            <button
+              type="button"
+              className="btn-toolbar-danger"
+              onClick={handleEmptyTrash}
+            >
+              清空
             </button>
           )}
         </div>
@@ -870,6 +1497,15 @@ export function App() {
             </button>
           )}
           {syncMessage && ` · ${syncMessage}`}
+          <select
+            className="sort-select"
+            aria-label="排序方式"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as "updated" | "title")}
+          >
+            <option value="updated">按时间</option>
+            <option value="title">按标题</option>
+          </select>
         </div>
         <div className="note-list">
           {visibleNotes.map((note) => (
@@ -881,6 +1517,9 @@ export function App() {
               }}
             >
               <div className="note-title">
+                {pinnedKeys.has(`${note.kb_id}:${note.note_id}`) && (
+                  <span className="badge-pin" title="已置顶">置顶</span>
+                )}
                 {note.title}
                 {!note.last_opened_at && !note.is_deleted && (
                   <span className="badge-unread">未读</span>
@@ -912,7 +1551,22 @@ export function App() {
             </button>
           ))}
           {visibleNotes.length === 0 && (
-            <div className="empty-state">当前视图没有匹配的笔记</div>
+            <div className="empty-state">
+              {searchQuery.trim() ? (
+                <>
+                  <div>当前搜索「{searchQuery.trim()}」在此视图下无匹配</div>
+                  <button
+                    type="button"
+                    className="btn-inline-link"
+                    onClick={() => setSearchQuery("")}
+                  >
+                    清除搜索
+                  </button>
+                </>
+              ) : (
+                "当前视图没有匹配的笔记"
+              )}
+            </div>
           )}
         </div>
       </section>
@@ -929,10 +1583,35 @@ export function App() {
           <>
             <header className="toolbar">
               <div className="toolbar-title">
-                {activeNote?.title ?? "未选择笔记"}
+                {activeNote && !isReadOnly ? (
+                  <input
+                    className="toolbar-title-input"
+                    type="text"
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onBlur={() => handleRenameNoteTitle(titleDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                  />
+                ) : (
+                  activeNote?.title ?? "未选择笔记"
+                )}
                 {activeKb.is_read_only && <span className="badge-ro">群组只读</span>}
               </div>
               <div className="toolbar-actions">
+                {activeNote && (
+                  <button
+                    type="button"
+                    className={`btn-account ${pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`) ? "active" : ""}`}
+                    title={pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`) ? "取消置顶" : "置顶笔记"}
+                    onClick={handleTogglePin}
+                  >
+                    {pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`) ? "已置顶" : "置顶"}
+                  </button>
+                )}
                 {isConnected && (
                   <button
                     type="button"
@@ -989,6 +1668,52 @@ export function App() {
                   />
                   单换行换行（breaks）
                 </label>
+                {activeNote && activeNote.is_deleted && (
+                  <button
+                    type="button"
+                    className="btn-toolbar-danger"
+                    onClick={() => handlePurgeTrashedNote(activeNote)}
+                  >
+                    彻底删除
+                  </button>
+                )}
+                {activeNote && (
+                  <>
+                    <button type="button" className="btn-account" title="导出 Markdown" onClick={handleExportMarkdown}>
+                      .md
+                    </button>
+                    <button type="button" className="btn-account" title="导出 HTML" onClick={handleExportHtml}>
+                      .html
+                    </button>
+                    <button type="button" className="btn-account" title="打印或另存为 PDF" onClick={() => window.print()}>
+                      打印
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="btn-account"
+                  title="缩小正文字号"
+                  onClick={() => setPreviewFontSize((s) => Math.max(12, s - 1))}
+                >
+                  A-
+                </button>
+                <button
+                  type="button"
+                  className="btn-account"
+                  title="放大正文字号"
+                  onClick={() => setPreviewFontSize((s) => Math.min(22, s + 1))}
+                >
+                  A+
+                </button>
+                <button
+                  type="button"
+                  className="btn-account"
+                  title={darkMode ? "切换亮色主题" : "切换深色主题"}
+                  onClick={() => setDarkMode((v) => !v)}
+                >
+                  {darkMode ? "☀" : "☾"}
+                </button>
                 <div className="mode-group">
                   <button
                     className={viewMode === "edit" ? "active" : ""}
@@ -1028,13 +1753,99 @@ export function App() {
               </div>
             )}
 
-            <div className={`workspace mode-${viewMode}`} style={{ position: "relative" }}>
+            {activeNote && !isReadOnly && (
+              <div className="note-meta-bar">
+                <label className="meta-folder-picker">
+                  <span>目录</span>
+                  <select
+                    value={activeNote.folder_path}
+                    onChange={(e) => handleMoveNoteFolder(e.target.value)}
+                  >
+                    {!kbFolders.some((f) => f.path === activeNote.folder_path) && (
+                      <option value={activeNote.folder_path}>{activeNote.folder_path}</option>
+                    )}
+                    {kbFolders.map((f) => (
+                      <option key={f.path} value={f.path}>
+                        {f.path}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="meta-tags-picker">
+                  {activeNote.tag_ids.map((tid) => {
+                    const t = kbTags.find((x) => x.tag_id === tid);
+                    return (
+                      <span key={tid} className="tag-chip editable">
+                        #{t?.name ?? tid}
+                        <button
+                          type="button"
+                          className="tag-remove-btn"
+                          onClick={() => handleRemoveTagFromNote(tid)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                  {kbTags.some((t) => !activeNote.tag_ids.includes(t.tag_id)) && (
+                    <select
+                      className="tag-add-select"
+                      value=""
+                      onChange={(e) => handleAddTagToNote(e.target.value)}
+                    >
+                      <option value="">+ 标签</option>
+                      {kbTags
+                        .filter((t) => !activeNote.tag_ids.includes(t.tag_id))
+                        .map((t) => (
+                          <option key={t.tag_id} value={t.tag_id}>
+                            #{t.name}
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {authExpired && (
+              <div className="auth-expired-banner">
+                <span>登录会话已过期（301），请重新登录以继续同步。</span>
+                <button type="button" className="btn-account" onClick={() => { setAuthExpired(false); setShowLogin(true); }}>
+                  重新登录
+                </button>
+              </div>
+            )}
+            {activeNote && !isReadOnly && activeNote.format === "md" && viewMode !== "preview" && (
+              <MarkdownToolbar
+                onInsertSnippet={handleInsertSnippet}
+                onUploadImage={handleUploadImageFile}
+                onUploadAttachment={handleUploadAttachmentFile}
+              />
+            )}
+            {activeAttachments.length > 0 && (
+              <div className="attachment-bar">
+                <span className="attachment-label">附件</span>
+                {activeAttachments.map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className="attachment-chip"
+                    onClick={() => handleDownloadAttachment(name)}
+                    title="点击下载附件"
+                  >
+                    📎 {decodeURIComponent(name)}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className={`workspace mode-${viewMode}`} style={{ position: "relative", fontSize: `${previewFontSize}px` }}>
               {viewMode !== "preview" && activeNote && (
                 <div className="pane-editor">
                   <CodeMirrorEditor
                     value={activeNote.body}
                     readOnly={isReadOnly}
                     onChange={handleBodyChange}
+                    onUploadImage={handleUploadImageFile}
                   />
                 </div>
               )}
@@ -1043,14 +1854,16 @@ export function App() {
                   className="pane-preview legacy-iframe"
                   title={`旧版 HTML 预览：${activeNote.title}`}
                   sandbox=""
-                  srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:system-ui,-apple-system,sans-serif;line-height:1.65;color:#1f2937;padding:20px 24px;margin:0;word-break:break-word;}img{max-width:100%;height:auto;}pre{overflow-x:auto;background:#f3f4f6;padding:12px;border-radius:6px;}</style></head><body>${previewHtml}</body></html>`}
+                  srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:system-ui,-apple-system,sans-serif;line-height:1.65;color:#1f2937;padding:20px 24px;margin:0;word-break:break-word;}img{max-width:100%;height:auto;}pre{overflow-x:auto;background:#f3f4f6;padding:12px;border-radius:6px;}</style></head><body>${renderedPreviewHtml}</body></html>`}
                   style={{ border: "none", width: "100%", height: "100%", background: "#fff" }}
                 />
               ) : (
                 viewMode !== "edit" && activeNote && (
                   <div
                     className="pane-preview markdown-body"
-                    dangerouslySetInnerHTML={{ __html: previewHtml }}
+                    style={{ fontSize: `${previewFontSize}px` }}
+                    onClick={handlePreviewClick}
+                    dangerouslySetInnerHTML={{ __html: renderedPreviewHtml }}
                   />
                 )
               )}
@@ -1129,11 +1942,56 @@ export function App() {
           </div>
         </div>
       )}
+      {showQuickOpen && (
+        <div className="modal-backdrop" onClick={() => setShowQuickOpen(false)}>
+          <div className="modal-card quick-open-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>快速跳转笔记（Ctrl+K）</h3>
+              <button type="button" className="icon-btn" onClick={() => setShowQuickOpen(false)}>×</button>
+            </div>
+            <input
+              type="text"
+              className="quick-open-input"
+              placeholder="输入标题或目录关键词…"
+              value={quickOpenQuery}
+              onChange={(e) => setQuickOpenQuery(e.target.value)}
+              autoFocus
+            />
+            <div className="quick-open-list">
+              {notes
+                .filter((n) => !n.is_deleted)
+                .filter((n) => {
+                  const q = quickOpenQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return n.title.toLowerCase().includes(q) || n.folder_path.toLowerCase().includes(q);
+                })
+                .slice(0, 20)
+                .map((n) => (
+                  <button
+                    key={`${n.kb_id}:${n.note_id}`}
+                    type="button"
+                    className="quick-open-item"
+                    onClick={() => {
+                      setActiveKbId(n.kb_id);
+                      void handleOpenNote(n.kb_id, n.note_id);
+                      setShowWelcome(false);
+                      setShowQuickOpen(false);
+                    }}
+                  >
+                    <span>{n.title}</span>
+                    <span className="quick-open-path">{n.folder_path}</span>
+                  </button>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
       {showLogin && (
         <LoginModal
           onLogin={handleLogin}
           onCancel={() => setShowLogin(false)}
-          initialServerUrl={session.isOfflineDemo ? "" : session.serverUrl}
+          initialServerUrl={session.isOfflineDemo ? undefined : session.serverUrl}
+          initialUserId={session.isOfflineDemo ? undefined : session.userId}
         />
       )}
       {showPendingOps && (

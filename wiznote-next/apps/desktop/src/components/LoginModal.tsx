@@ -1,24 +1,53 @@
 import { FormEvent, useState } from "react";
 import type { LoginPayload } from "../services/coreBridge";
 
+const DEFAULT_SERVER_URL = "https://120.26.116.164:9005";
+const LS_SERVER_URL = "wiznote_next_last_server_url";
+const LS_USER_ID = "wiznote_next_last_user_id";
+const LS_TRUST_SELF_SIGNED = "wiznote_next_last_trust_self_signed";
+
 interface LoginModalProps {
   onLogin: (payload: LoginPayload) => Promise<void>;
   onCancel?: () => void;
   initialServerUrl?: string;
+  initialUserId?: string;
+}
+
+function readLocal(key: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeLocal(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors in restricted webviews
+  }
 }
 
 export function LoginModal({
   onLogin,
   onCancel,
   initialServerUrl = "",
+  initialUserId = "",
 }: LoginModalProps) {
-  const [serverUrl, setServerUrl] = useState(initialServerUrl);
-  const [userId, setUserId] = useState("");
+  const savedUrl = readLocal(LS_SERVER_URL);
+  const savedUser = readLocal(LS_USER_ID);
+  const savedTrust = readLocal(LS_TRUST_SELF_SIGNED) === "true";
+
+  const [serverUrl, setServerUrl] = useState(
+    initialServerUrl || savedUrl || DEFAULT_SERVER_URL
+  );
+  const [userId, setUserId] = useState(initialUserId || savedUser || "");
   const [password, setPassword] = useState("");
-  const [showTls, setShowTls] = useState(false);
+  const [showTls, setShowTls] = useState(savedTrust);
   const [tlsCaPem, setTlsCaPem] = useState("");
   const [tlsFingerprint, setTlsFingerprint] = useState("");
-  const [trustSelfSigned, setTrustSelfSigned] = useState(false);
+  const [trustSelfSigned, setTrustSelfSigned] = useState(savedTrust);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -28,12 +57,19 @@ export function LoginModal({
       setError("请填写服务器地址、账号和密码");
       return;
     }
+    const cleanUrl = serverUrl.trim();
+    const cleanUser = userId.trim();
+    // Remember non-sensitive login defaults (never password)
+    writeLocal(LS_SERVER_URL, cleanUrl);
+    writeLocal(LS_USER_ID, cleanUser);
+    writeLocal(LS_TRUST_SELF_SIGNED, trustSelfSigned ? "true" : "false");
+
     setError("");
     setSubmitting(true);
     try {
       await onLogin({
-        serverUrl: serverUrl.trim(),
-        userId: userId.trim(),
+        serverUrl: cleanUrl,
+        userId: cleanUser,
         password,
         tlsCaPem: tlsCaPem.trim() || undefined,
         tlsFingerprint: tlsFingerprint.trim() || undefined,

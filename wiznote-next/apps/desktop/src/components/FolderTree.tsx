@@ -16,6 +16,8 @@ interface FolderTreeProps {
   onSelectFolder: (path: string) => void;
   canCreateFolder: boolean;
   onCreateFolder: (parentPath: string, name: string) => void;
+  onRenameFolder?: (oldPath: string, newPath: string) => void;
+  onDeleteFolder?: (path: string) => void;
 }
 
 function normalizePath(p: string): string {
@@ -90,6 +92,8 @@ export function FolderTree({
   onSelectFolder,
   canCreateFolder,
   onCreateFolder,
+  onRenameFolder,
+  onDeleteFolder,
 }: FolderTreeProps) {
   const [expanded, setExpanded] = useState<Set<string>>(
     () => new Set(["/工作日志", "/工作日志/2026", "/项目", "/规范"])
@@ -120,6 +124,26 @@ export function FolderTree({
     setCreating(false);
   };
 
+  const handleRenameClick = (node: TreeNode) => {
+    if (!onRenameFolder) return;
+    const nextName = window.prompt("重命名目录为：", node.name)?.trim().replace(/\//g, "");
+    if (!nextName || nextName === node.name) return;
+    const parts = node.path.split("/").filter(Boolean);
+    parts[parts.length - 1] = nextName;
+    const newPath = "/" + parts.join("/");
+    onRenameFolder(node.path, newPath);
+  };
+
+  const handleDeleteClick = (node: TreeNode) => {
+    if (!onDeleteFolder) return;
+    const msg =
+      node.recursiveCount > 0
+        ? `目录「${node.name}」下包含 ${node.recursiveCount} 篇笔记，确定删除该目录吗？`
+        : `确定删除目录「${node.name}」吗？`;
+    if (!window.confirm(msg)) return;
+    onDeleteFolder(node.path);
+  };
+
   const renderNode = (node: TreeNode, depth: number) => {
     const isExpanded = expanded.has(node.path);
     const hasChildren = node.children.length > 0;
@@ -142,7 +166,33 @@ export function FolderTree({
           >
             {hasChildren ? (isExpanded ? "▾" : "▸") : "·"}
           </button>
-          <span className="tree-label">{node.name}</span>
+          <span className="tree-label" title={node.path}>
+            {node.name}
+          </span>
+          {canCreateFolder && (onRenameFolder || onDeleteFolder) && (
+            <span className="tree-hover-actions" onClick={(e) => e.stopPropagation()}>
+              {onRenameFolder && (
+                <button
+                  type="button"
+                  className="tree-mini-btn"
+                  title="重命名目录"
+                  onClick={() => handleRenameClick(node)}
+                >
+                  ✎
+                </button>
+              )}
+              {onDeleteFolder && (
+                <button
+                  type="button"
+                  className="tree-mini-btn danger"
+                  title="删除目录"
+                  onClick={() => handleDeleteClick(node)}
+                >
+                  ×
+                </button>
+              )}
+            </span>
+          )}
           <span className="tree-count">{node.recursiveCount}</span>
         </div>
         {hasChildren &&
