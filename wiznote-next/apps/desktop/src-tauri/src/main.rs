@@ -5,7 +5,8 @@ use note_core::db::LocalStore;
 use note_core::facade::NoteCoreFacade;
 use note_core::models::{
     FlushReport, Folder, LoginRequest, NoteFormat, NoteRecord, PendingOpRecord, RemoteKb,
-    SaveNoteInput, SearchHit, ServerCapabilities, SyncReport, Tag,
+    RemoteNoteBody, RemoteResource, RevisionMeta, SaveNoteInput, SearchHit, ServerCapabilities,
+    SyncReport, Tag, TagUpsert,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -182,6 +183,126 @@ async fn flush_pending_ops(state: State<'_, AppState>) -> Result<FlushReport, St
 }
 
 #[tauri::command]
+fn retry_pending_op(state: State<'_, AppState>, op_id: String) -> Result<(), String> {
+    state
+        .core
+        .retry_pending_op(&op_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn discard_pending_op(state: State<'_, AppState>, op_id: String) -> Result<(), String> {
+    state
+        .core
+        .discard_pending_op(&op_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rename_folder(
+    state: State<'_, AppState>,
+    kb_id: String,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    state
+        .core
+        .rename_folder(&kb_id, &old_path, &new_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_folder(state: State<'_, AppState>, kb_id: String, path: String) -> Result<(), String> {
+    state
+        .core
+        .delete_folder(&kb_id, &path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upsert_tag(
+    state: State<'_, AppState>,
+    kb_id: String,
+    tag: TagUpsert,
+) -> Result<Tag, String> {
+    state
+        .core
+        .upsert_tag(&kb_id, tag)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_tag(
+    state: State<'_, AppState>,
+    kb_id: String,
+    tag_id: String,
+) -> Result<(), String> {
+    state
+        .core
+        .delete_tag(&kb_id, &tag_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_revisions(
+    state: State<'_, AppState>,
+    kb_id: String,
+    note_id: String,
+) -> Result<Vec<RevisionMeta>, String> {
+    state
+        .core
+        .list_revisions(&kb_id, &note_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_revision(
+    state: State<'_, AppState>,
+    kb_id: String,
+    note_id: String,
+    rev_id: String,
+) -> Result<RemoteNoteBody, String> {
+    state
+        .core
+        .fetch_revision(&kb_id, &note_id, &rev_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upload_resource(
+    state: State<'_, AppState>,
+    kb_id: String,
+    note_id: String,
+    name: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+) -> Result<RemoteResource, String> {
+    state
+        .core
+        .upload_resource(&kb_id, &note_id, name, mime_type, bytes)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_resource(
+    state: State<'_, AppState>,
+    kb_id: String,
+    note_id: String,
+    name: String,
+) -> Result<Vec<u8>, String> {
+    state
+        .core
+        .download_resource(&kb_id, &note_id, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn search_notes(
     state: State<'_, AppState>,
     kb_id: Option<String>,
@@ -246,6 +367,16 @@ fn main() {
             convert_legacy_copy,
             list_pending_ops,
             flush_pending_ops,
+            retry_pending_op,
+            discard_pending_op,
+            rename_folder,
+            delete_folder,
+            upsert_tag,
+            delete_tag,
+            list_revisions,
+            fetch_revision,
+            upload_resource,
+            download_resource,
             search_notes,
             check_note_writable,
             sync_kb

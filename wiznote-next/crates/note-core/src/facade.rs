@@ -1,12 +1,14 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-use crate::db::{sha256_hex, LocalStore};
+use crate::db::{sha256_hex, sha256_hex_bytes, LocalStore};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     FlushReport, Folder, LocalNoteUpload, LoginRequest, NoteFormat, NoteRecord, PendingOpRecord,
-    RemoteKb, SaveNoteInput, SearchHit, ServerCapabilities, Session, SyncReport, UpsertResult,
+    RemoteKb, RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta, SaveNoteInput,
+    SearchHit, ServerCapabilities, Session, SyncReport, Tag, TagUpsert, UpsertResult,
 };
 use crate::sync::SyncAdapter;
 
@@ -23,24 +25,47 @@ fn backoff_delay_ms(retry_count: i64) -> i64 {
 }
 
 fn strip_html_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+    // Preserve readable block-level line breaks when converting legacy HTML to Markdown copy.
+    let prepared = html
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<li>", "- ")
+        .replace("</li>", "\n")
+        .replace("</p>", "\n\n")
+        .replace("</div>", "\n")
+        .replace("</h1>", "\n\n")
+        .replace("</h2>", "\n\n")
+        .replace("</h3>", "\n\n")
+        .replace("</h4>", "\n\n")
+        .replace("</tr>", "\n");
+    let mut out = String::with_capacity(prepared.len());
     let mut in_tag = false;
-    let mut chars = html.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in prepared.chars() {
         if c == '<' {
             in_tag = true;
             continue;
         }
         if c == '>' {
             in_tag = false;
-            out.push(' ');
             continue;
         }
         if !in_tag {
             out.push(c);
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 /// Coarse-grained API boundary exposed to both Tauri 2 IPC (desktop) and
@@ -127,7 +152,7 @@ impl NoteCoreFacade {
             store.get_note_record(kb_id, note_id)?
         };
         if let Some(ref rec) = existing {
-            if rec.dirty || !rec.body.is_empty() {
+            if rec.dirty || (!rec.body.is_empty() && rec.body_version >= rec.remote_version) {
                 return Ok(rec.clone());
             }
         }
@@ -150,11 +175,12 @@ impl NoteCoreFacade {
             format: remote.format,
             body: remote.body,
             remote_version: remote.remote_version,
+            body_version: remote.remote_version,
             local_rev: existing.as_ref().map(|e| e.local_rev).unwrap_or(1),
             dirty: false,
-            conflict_of: existing.and_then(|e| e.conflict_of),
-            is_pinned: false,
-            is_deleted: false,
+            conflict_of: existing.as_ref().and_then(|e| e.conflict_of.clone()),
+            is_pinned: existing.as_ref().map(|e| e.is_pinned).unwrap_or(false),
+            is_deleted: existing.as_ref().map(|e| e.is_deleted).unwrap_or(false),
             created_at: remote.updated_at,
             updated_at: remote.updated_at,
             last_opened_at: Some(now_ms()),
@@ -189,6 +215,192 @@ impl NoteCoreFacade {
     pub fn list_pending_ops(&self, kb_id: Option<&str>) -> CoreResult<Vec<PendingOpRecord>> {
         let store = self.store.lock().expect("store lock poisoned");
         store.list_pending_ops(kb_id)
+    }
+
+    pub fn retry_pending_op(&self, op_id: &str) -> CoreResult<()> {
+        let store = self.store.lock().expect("store lock poisoned");
+        store.retry_pending_op(op_id)
+    }
+
+    pub fn discard_pending_op(&self, op_id: &str) -> CoreResult<()> {
+        let store = self.store.lock().expect("store lock poisoned");
+        store.delete_pending_op(op_id)
+    }
+
+    pub fn rename_folder(&self, kb_id: &str, old_path: &str, new_path: &str) -> CoreResult<()> {
+        let ts = now_ms();
+        let account_id = self
+            .current_session()
+            .map(|s| s.account_id)
+            .unwrap_or_else(|| "local".to_string());
+        let store = self.store.lock().expect("store lock poisoned");
+        if store.is_kb_read_only(kb_id)? {
+            return Err(CoreError::ReadOnlyKb(kb_id.to_string()));
+        }
+        store.rename_folder_local(kb_id, old_path, new_path, ts)?;
+        let payload = serde_json::json!({ "old_path": old_path, "new_path": new_path });
+        let idem_key = format!("folder:rename:{kb_id}:{old_path}:{new_path}:{ts}");
+        store.enqueue_pending_op(
+            &Uuid::now_v7().to_string(),
+            &idem_key,
+            &account_id,
+            kb_id,
+            "folder",
+            new_path,
+            "move",
+            &payload.to_string(),
+            ts,
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_folder(&self, kb_id: &str, path: &str) -> CoreResult<()> {
+        let ts = now_ms();
+        let account_id = self
+            .current_session()
+            .map(|s| s.account_id)
+            .unwrap_or_else(|| "local".to_string());
+        let store = self.store.lock().expect("store lock poisoned");
+        if store.is_kb_read_only(kb_id)? {
+            return Err(CoreError::ReadOnlyKb(kb_id.to_string()));
+        }
+        store.delete_folder_local(kb_id, path, ts)?;
+        let payload = serde_json::json!({ "path": path });
+        let idem_key = format!("folder:delete:{kb_id}:{path}:{ts}");
+        store.enqueue_pending_op(
+            &Uuid::now_v7().to_string(),
+            &idem_key,
+            &account_id,
+            kb_id,
+            "folder",
+            path,
+            "delete",
+            &payload.to_string(),
+            ts,
+        )?;
+        Ok(())
+    }
+
+    pub async fn upsert_tag(&self, kb_id: &str, tag: TagUpsert) -> CoreResult<Tag> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            if store.is_kb_read_only(kb_id)? {
+                return Err(CoreError::ReadOnlyKb(kb_id.to_string()));
+            }
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        let remote = self.adapter.upsert_tag(&session, &kb, &tag).await?;
+        let store = self.store.lock().expect("store lock poisoned");
+        store.upsert_tag(&remote)?;
+        Ok(remote)
+    }
+
+    pub async fn delete_tag(&self, kb_id: &str, tag_id: &str) -> CoreResult<()> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            if store.is_kb_read_only(kb_id)? {
+                return Err(CoreError::ReadOnlyKb(kb_id.to_string()));
+            }
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        self.adapter.delete_tag(&session, &kb, tag_id).await?;
+        let store = self.store.lock().expect("store lock poisoned");
+        store.delete_tag_local(kb_id, tag_id)
+    }
+
+    pub async fn list_revisions(&self, kb_id: &str, note_id: &str) -> CoreResult<Vec<RevisionMeta>> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        self.adapter.list_revisions(&session, &kb, note_id).await
+    }
+
+    pub async fn fetch_revision(
+        &self,
+        kb_id: &str,
+        note_id: &str,
+        rev_id: &str,
+    ) -> CoreResult<RemoteNoteBody> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        self.adapter.fetch_revision(&session, &kb, note_id, rev_id).await
+    }
+
+    pub async fn upload_resource(
+        &self,
+        kb_id: &str,
+        note_id: &str,
+        name: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> CoreResult<RemoteResource> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            if store.is_kb_read_only(kb_id)? {
+                return Err(CoreError::ReadOnlyKb(kb_id.to_string()));
+            }
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        let sha256 = sha256_hex_bytes(&bytes);
+        self.adapter
+            .upload_resource(
+                &session,
+                &kb,
+                note_id,
+                ResourceUpload {
+                    name,
+                    mime_type,
+                    bytes,
+                    sha256,
+                },
+            )
+            .await
+    }
+
+    pub async fn download_resource(
+        &self,
+        kb_id: &str,
+        note_id: &str,
+        name: &str,
+    ) -> CoreResult<Vec<u8>> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        self.adapter.download_resource(&session, &kb, note_id, name).await
     }
 
     /// Saves a Markdown note locally first (atomic metadata + body + FTS5) and
@@ -239,11 +451,12 @@ impl NoteCoreFacade {
             format: NoteFormat::Md,
             body: input.body,
             remote_version,
+            body_version: remote_version,
             local_rev,
             dirty: true,
-            conflict_of: existing.and_then(|e| e.conflict_of),
-            is_pinned: false,
-            is_deleted: false,
+            conflict_of: existing.as_ref().and_then(|e| e.conflict_of.clone()),
+            is_pinned: existing.as_ref().map(|e| e.is_pinned).unwrap_or(false),
+            is_deleted: existing.as_ref().map(|e| e.is_deleted).unwrap_or(false),
             created_at,
             updated_at: ts,
             last_opened_at,
@@ -268,12 +481,11 @@ impl NoteCoreFacade {
             record.local_rev,
             &sha256_hex(&record.body)[..12]
         );
-        store.enqueue_pending_op(
+        store.coalesce_or_enqueue_note_op(
             &Uuid::now_v7().to_string(),
             &idem_key,
             &record.account_id,
             &record.kb_id,
-            "note",
             &record.note_id,
             op_type,
             &payload.to_string(),
@@ -427,7 +639,13 @@ impl NoteCoreFacade {
         };
 
         let mut report = FlushReport::default();
+        let mut failed_entities: HashSet<(String, String, String)> = HashSet::new();
         for op in ops {
+            let entity_key = (op.kb_id.clone(), op.entity_type.clone(), op.entity_id.clone());
+            if failed_entities.contains(&entity_key) {
+                report.skipped += 1;
+                continue;
+            }
             let kb = {
                 let store = self.store.lock().expect("store lock poisoned");
                 store.get_kb(&op.kb_id)?
@@ -443,7 +661,22 @@ impl NoteCoreFacade {
                 continue;
             }
 
-            let res: CoreResult<Option<NoteRecord>> = match (op.entity_type.as_str(), op.op_type.as_str()) {
+            if !matches!(
+                (op.entity_type.as_str(), op.op_type.as_str()),
+                ("note", "create")
+                    | ("note", "update")
+                    | ("note", "delete")
+                    | ("note", "restore")
+                    | ("folder", "create")
+                    | ("folder", "move")
+                    | ("folder", "delete")
+            ) {
+                report.skipped += 1;
+                continue;
+            }
+
+            let res: CoreResult<Option<NoteRecord>> = async {
+                match (op.entity_type.as_str(), op.op_type.as_str()) {
                 ("note", "create") | ("note", "update") => {
                     let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
                     let upload = LocalNoteUpload {
@@ -467,14 +700,51 @@ impl NoteCoreFacade {
                     } else {
                         None
                     };
-                    match self
-                        .adapter
-                        .upsert_note(&session, &kb, &upload, base_version, &op.idempotency_key)
-                        .await?
-                    {
-                        UpsertResult::Ok { remote_version, .. } => {
+                    let upsert_res = if let Some(base_v) = base_version {
+                        if !self.adapter.capabilities().optimistic_locking {
+                            match self.adapter.fetch_note(&session, &kb, &upload.note_id).await {
+                                Ok(remote) if remote.remote_version > base_v => {
+                                    UpsertResult::Conflict {
+                                        remote_snapshot: remote,
+                                    }
+                                }
+                                Ok(_) | Err(CoreError::NotFound(_)) => {
+                                    self.adapter
+                                        .upsert_note(&session, &kb, &upload, base_version, &op.idempotency_key)
+                                        .await?
+                                }
+                                Err(err) => Err(err)?,
+                            }
+                        } else {
+                            self.adapter
+                                .upsert_note(&session, &kb, &upload, base_version, &op.idempotency_key)
+                                .await?
+                        }
+                    } else {
+                        self.adapter
+                            .upsert_note(&session, &kb, &upload, base_version, &op.idempotency_key)
+                            .await?
+                    };
+                    match upsert_res {
+                        UpsertResult::Ok {
+                            note_id: server_note_id,
+                            remote_version,
+                        } => {
                             let store = self.store.lock().expect("store lock poisoned");
-                            store.mark_note_synced(&kb.kb_id, &upload.note_id, remote_version)?;
+                            if server_note_id != upload.note_id {
+                                store.rekey_note_id(
+                                    &kb.kb_id,
+                                    &upload.note_id,
+                                    &server_note_id,
+                                    remote_version,
+                                )?;
+                            } else {
+                                store.mark_note_synced(
+                                    &kb.kb_id,
+                                    &upload.note_id,
+                                    remote_version,
+                                )?;
+                            }
                             Ok(None)
                         }
                         UpsertResult::Conflict { remote_snapshot } => {
@@ -487,6 +757,7 @@ impl NoteCoreFacade {
                                 format: NoteFormat::Md,
                                 body: upload.body.clone(),
                                 remote_version: 0,
+                                body_version: 0,
                                 local_rev: 1,
                                 dirty: true,
                                 conflict_of: Some(upload.note_id.clone()),
@@ -506,6 +777,7 @@ impl NoteCoreFacade {
                                 format: remote_snapshot.format,
                                 body: remote_snapshot.body,
                                 remote_version: remote_snapshot.remote_version,
+                                body_version: remote_snapshot.remote_version,
                                 local_rev: 1,
                                 dirty: false,
                                 conflict_of: None,
@@ -547,11 +819,23 @@ impl NoteCoreFacade {
                     self.adapter.create_folder(&session, &kb, path).await?;
                     Ok(None)
                 }
-                _ => {
-                    report.skipped += 1;
-                    continue;
+                ("folder", "move") => {
+                    let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
+                    let old_path = v.get("old_path").and_then(|x| x.as_str()).unwrap_or("");
+                    let new_path = v.get("new_path").and_then(|x| x.as_str()).unwrap_or(&op.entity_id);
+                    self.adapter.rename_folder(&session, &kb, old_path, new_path).await?;
+                    Ok(None)
                 }
-            };
+                ("folder", "delete") => {
+                    let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
+                    let path = v.get("path").and_then(|x| x.as_str()).unwrap_or(&op.entity_id);
+                    self.adapter.delete_folder(&session, &kb, path).await?;
+                    Ok(None)
+                }
+                _ => Ok(None),
+                }
+            }
+            .await;
 
             match res {
                 Ok(None) => {
@@ -565,6 +849,7 @@ impl NoteCoreFacade {
                     report.conflicts += 1;
                 }
                 Err(err) => {
+                    failed_entities.insert(entity_key);
                     let next_at = now + backoff_delay_ms(op.retry_count);
                     let store = self.store.lock().expect("store lock poisoned");
                     store.mark_op_failed(&op.op_id, &err.to_string(), next_at)?;
@@ -597,6 +882,18 @@ impl NoteCoreFacade {
             }
             for tag in &batch.tags {
                 store.upsert_tag(tag)?;
+            }
+            if !self.adapter.capabilities().unified_change_cursor {
+                let remote_folder_paths: Vec<String> =
+                    batch.folders.iter().map(|f| f.path.clone()).collect();
+                let remote_tag_ids: Vec<String> =
+                    batch.tags.iter().map(|t| t.tag_id.clone()).collect();
+                store.reconcile_folders_and_tags(
+                    kb_id,
+                    &remote_folder_paths,
+                    &remote_tag_ids,
+                    ts,
+                )?;
             }
             for note in &batch.notes {
                 let existing = store.get_note_record(&note.kb_id, &note.note_id)?;

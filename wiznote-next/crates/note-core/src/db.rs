@@ -10,15 +10,19 @@ use crate::models::{
 
 pub const SCHEMA_SQL: &str = include_str!("../sql/schema.sql");
 
-pub fn sha256_hex(input: &str) -> String {
+pub fn sha256_hex_bytes(input: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
+    hasher.update(input);
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    sha256_hex_bytes(input.as_bytes())
 }
 
 pub fn escape_fts5_query(query: &str) -> String {
@@ -49,15 +53,31 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
+    fn ensure_migrations(conn: &Connection) -> CoreResult<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(notes)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !cols.iter().any(|c| c == "body_version") {
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN body_version INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_migrations(&conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_migrations(&conn)?;
         Ok(Self { conn })
     }
 
@@ -345,7 +365,10 @@ impl LocalStore {
                title = excluded.title,
                format = excluded.format,
                remote_version = excluded.remote_version,
-               content_hash = excluded.content_hash,
+               content_hash = CASE
+                 WHEN excluded.content_hash = '' THEN notes.content_hash
+                 ELSE excluded.content_hash
+               END,
                is_pinned = excluded.is_pinned,
                is_deleted = excluded.is_deleted,
                updated_at = excluded.updated_at
@@ -389,14 +412,15 @@ impl LocalStore {
         self.conn.execute(
             "INSERT INTO notes (
                 kb_id, note_id, account_id, folder_path, title, format,
-                remote_version, local_rev, content_hash, dirty, conflict_of,
+                remote_version, body_version, local_rev, content_hash, dirty, conflict_of,
                 is_pinned, is_deleted, created_at, updated_at, last_opened_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(kb_id, note_id) DO UPDATE SET
                folder_path = excluded.folder_path,
                title = excluded.title,
                format = excluded.format,
                remote_version = excluded.remote_version,
+               body_version = excluded.body_version,
                local_rev = excluded.local_rev,
                content_hash = excluded.content_hash,
                dirty = excluded.dirty,
@@ -413,6 +437,7 @@ impl LocalStore {
                 note.title,
                 fmt,
                 note.remote_version as i64,
+                note.body_version as i64,
                 note.local_rev as i64,
                 hash,
                 if note.dirty { 1 } else { 0 },
@@ -442,7 +467,7 @@ impl LocalStore {
             .conn
             .query_row(
                 "SELECT n.kb_id, n.note_id, n.account_id, n.folder_path, n.title, n.format,
-                        COALESCE(b.body, ''), n.remote_version, n.local_rev, n.dirty,
+                        COALESCE(b.body, ''), n.remote_version, n.body_version, n.local_rev, n.dirty,
                         n.conflict_of, n.is_pinned, n.is_deleted, n.created_at, n.updated_at,
                         n.last_opened_at
                  FROM notes n
@@ -459,14 +484,15 @@ impl LocalStore {
                         format: str_to_format(&r.get::<_, String>(5)?),
                         body: r.get(6)?,
                         remote_version: r.get::<_, i64>(7)?.max(0) as u64,
-                        local_rev: r.get::<_, i64>(8)?.max(1) as u64,
-                        dirty: r.get::<_, i64>(9)? != 0,
-                        conflict_of: r.get(10)?,
-                        is_pinned: r.get::<_, i64>(11)? != 0,
-                        is_deleted: r.get::<_, i64>(12)? != 0,
-                        created_at: r.get(13)?,
-                        updated_at: r.get(14)?,
-                        last_opened_at: r.get(15)?,
+                        body_version: r.get::<_, i64>(8)?.max(0) as u64,
+                        local_rev: r.get::<_, i64>(9)?.max(1) as u64,
+                        dirty: r.get::<_, i64>(10)? != 0,
+                        conflict_of: r.get(11)?,
+                        is_pinned: r.get::<_, i64>(12)? != 0,
+                        is_deleted: r.get::<_, i64>(13)? != 0,
+                        created_at: r.get(14)?,
+                        updated_at: r.get(15)?,
+                        last_opened_at: r.get(16)?,
                         tag_ids: Vec::new(),
                     })
                 },
@@ -481,7 +507,7 @@ impl LocalStore {
     pub fn list_note_records(&self, kb_id: &str, include_deleted: bool) -> CoreResult<Vec<NoteRecord>> {
         let sql = if include_deleted {
             "SELECT n.kb_id, n.note_id, n.account_id, n.folder_path, n.title, n.format,
-                    COALESCE(b.body, ''), n.remote_version, n.local_rev, n.dirty,
+                    COALESCE(b.body, ''), n.remote_version, n.body_version, n.local_rev, n.dirty,
                     n.conflict_of, n.is_pinned, n.is_deleted, n.created_at, n.updated_at,
                     n.last_opened_at
              FROM notes n
@@ -490,7 +516,7 @@ impl LocalStore {
              ORDER BY n.is_pinned DESC, n.updated_at DESC"
         } else {
             "SELECT n.kb_id, n.note_id, n.account_id, n.folder_path, n.title, n.format,
-                    COALESCE(b.body, ''), n.remote_version, n.local_rev, n.dirty,
+                    COALESCE(b.body, ''), n.remote_version, n.body_version, n.local_rev, n.dirty,
                     n.conflict_of, n.is_pinned, n.is_deleted, n.created_at, n.updated_at,
                     n.last_opened_at
              FROM notes n
@@ -510,14 +536,15 @@ impl LocalStore {
                     format: str_to_format(&r.get::<_, String>(5)?),
                     body: r.get(6)?,
                     remote_version: r.get::<_, i64>(7)?.max(0) as u64,
-                    local_rev: r.get::<_, i64>(8)?.max(1) as u64,
-                    dirty: r.get::<_, i64>(9)? != 0,
-                    conflict_of: r.get(10)?,
-                    is_pinned: r.get::<_, i64>(11)? != 0,
-                    is_deleted: r.get::<_, i64>(12)? != 0,
-                    created_at: r.get(13)?,
-                    updated_at: r.get(14)?,
-                    last_opened_at: r.get(15)?,
+                    body_version: r.get::<_, i64>(8)?.max(0) as u64,
+                    local_rev: r.get::<_, i64>(9)?.max(1) as u64,
+                    dirty: r.get::<_, i64>(10)? != 0,
+                    conflict_of: r.get(11)?,
+                    is_pinned: r.get::<_, i64>(12)? != 0,
+                    is_deleted: r.get::<_, i64>(13)? != 0,
+                    created_at: r.get(14)?,
+                    updated_at: r.get(15)?,
+                    last_opened_at: r.get(16)?,
                     tag_ids: Vec::new(),
                 })
             })?
@@ -546,10 +573,193 @@ impl LocalStore {
 
     pub fn mark_note_synced(&self, kb_id: &str, note_id: &str, remote_version: u64) -> CoreResult<()> {
         self.conn.execute(
-            "UPDATE notes SET dirty = 0, remote_version = ?3 WHERE kb_id = ?1 AND note_id = ?2",
+            "UPDATE notes SET dirty = 0, remote_version = ?3, body_version = ?3 WHERE kb_id = ?1 AND note_id = ?2",
             params![kb_id, note_id, remote_version as i64],
         )?;
         Ok(())
+    }
+
+    /// Migrates a locally created note (metadata, body, tags, resources, FTS5) to the
+    /// server-assigned `docGuid` so subsequent syncs do not produce duplicate entries.
+    pub fn rekey_note_id(
+        &self,
+        kb_id: &str,
+        old_note_id: &str,
+        new_note_id: &str,
+        remote_version: u64,
+    ) -> CoreResult<()> {
+        if old_note_id == new_note_id {
+            return self.mark_note_synced(kb_id, old_note_id, remote_version);
+        }
+        let Some(mut rec) = self.get_note_record(kb_id, old_note_id)? else {
+            return Ok(());
+        };
+        let old_tags = rec.tag_ids.clone();
+        rec.note_id = new_note_id.to_string();
+        rec.remote_version = remote_version;
+        rec.dirty = false;
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM notes_fts WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, old_note_id],
+        )?;
+        tx.execute(
+            "INSERT INTO notes (
+                kb_id, note_id, account_id, folder_path, title, format,
+                remote_version, body_version, local_rev, content_hash, dirty, conflict_of,
+                is_pinned, is_deleted, created_at, updated_at, last_opened_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(kb_id, note_id) DO UPDATE SET
+               folder_path = excluded.folder_path,
+               title = excluded.title,
+               format = excluded.format,
+               remote_version = excluded.remote_version,
+               body_version = excluded.body_version,
+               local_rev = excluded.local_rev,
+               content_hash = excluded.content_hash,
+               dirty = 0,
+               conflict_of = excluded.conflict_of,
+               is_pinned = excluded.is_pinned,
+               is_deleted = excluded.is_deleted,
+               updated_at = excluded.updated_at,
+               last_opened_at = COALESCE(excluded.last_opened_at, notes.last_opened_at)",
+            params![
+                rec.kb_id,
+                rec.note_id,
+                rec.account_id,
+                rec.folder_path,
+                rec.title,
+                format_to_str(rec.format),
+                rec.remote_version as i64,
+                rec.local_rev as i64,
+                sha256_hex(&rec.body),
+                rec.conflict_of,
+                if rec.is_pinned { 1 } else { 0 },
+                if rec.is_deleted { 1 } else { 0 },
+                rec.created_at,
+                rec.updated_at,
+                rec.last_opened_at,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO note_bodies (kb_id, note_id, body, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kb_id, note_id) DO UPDATE SET
+               body = excluded.body,
+               updated_at = excluded.updated_at",
+            params![rec.kb_id, rec.note_id, rec.body, rec.updated_at],
+        )?;
+        tx.execute(
+            "DELETE FROM note_tags WHERE kb_id = ?1 AND note_id = ?2",
+            params![rec.kb_id, rec.note_id],
+        )?;
+        for tag_id in &old_tags {
+            tx.execute(
+                "INSERT OR IGNORE INTO note_tags (kb_id, note_id, tag_id) VALUES (?1, ?2, ?3)",
+                params![rec.kb_id, rec.note_id, tag_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE OR REPLACE resources SET note_id = ?3 WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, old_note_id, new_note_id],
+        )?;
+        tx.execute(
+            "INSERT INTO notes_fts (kb_id, note_id, title, body_text, folder_path, tag_names)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                rec.kb_id,
+                rec.note_id,
+                rec.title,
+                rec.body,
+                rec.folder_path,
+                old_tags.join(" "),
+            ],
+        )?;
+        // Keep queued follow-up ops pointing at the new server-assigned docGuid.
+        let queued: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT op_id, payload_json FROM pending_ops
+                 WHERE kb_id = ?1 AND entity_type = 'note' AND entity_id = ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![kb_id, old_note_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (op_id, payload_json) in queued {
+            let next_payload = match serde_json::from_str::<serde_json::Value>(&payload_json) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "note_id".to_string(),
+                            serde_json::Value::String(new_note_id.to_string()),
+                        );
+                    }
+                    v.to_string()
+                }
+                Err(_) => payload_json,
+            };
+            tx.execute(
+                "UPDATE pending_ops SET entity_id = ?2, payload_json = ?3 WHERE op_id = ?1",
+                params![op_id, new_note_id, next_payload],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM notes WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, old_note_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Coalesces repeated local edits into an existing queued `create`/`update` op
+    /// for the same note so typing continuously does not flood `pending_ops`.
+    pub fn coalesce_or_enqueue_note_op(
+        &self,
+        op_id: &str,
+        idempotency_key: &str,
+        account_id: &str,
+        kb_id: &str,
+        note_id: &str,
+        op_type: &str,
+        payload_json: &str,
+        now_ms: i64,
+    ) -> CoreResult<bool> {
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT op_id, op_type FROM pending_ops
+                 WHERE kb_id = ?1 AND entity_type = 'note' AND entity_id = ?2
+                   AND op_type IN ('create', 'update')
+                 ORDER BY created_at DESC LIMIT 1",
+                params![kb_id, note_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_op_id, _existing_type)) = existing {
+            self.conn.execute(
+                "UPDATE pending_ops
+                 SET idempotency_key = ?2, payload_json = ?3, retry_count = 0,
+                     next_retry_at = 0, last_error = NULL, created_at = ?4
+                 WHERE op_id = ?1",
+                params![existing_op_id, idempotency_key, payload_json, now_ms],
+            )?;
+            return Ok(true);
+        }
+        self.enqueue_pending_op(
+            op_id,
+            idempotency_key,
+            account_id,
+            kb_id,
+            "note",
+            note_id,
+            op_type,
+            payload_json,
+            now_ms,
+        )
     }
 
     pub fn enqueue_pending_op(
@@ -629,7 +839,7 @@ impl LocalStore {
         let mut stmt = self.conn.prepare(
             "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
                     op_type, payload_json, retry_count, next_retry_at, last_error, created_at
-             FROM pending_ops WHERE next_retry_at <= ?1 ORDER BY created_at ASC",
+             FROM pending_ops WHERE next_retry_at <= ?1 AND retry_count < 8 ORDER BY created_at ASC",
         )?;
         let rows = stmt
             .query_map(params![now_ms], |r| {
@@ -668,6 +878,192 @@ impl LocalStore {
         Ok(())
     }
 
+    pub fn retry_pending_op(&self, op_id: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE pending_ops SET retry_count = 0, next_retry_at = 0, last_error = NULL WHERE op_id = ?1",
+            params![op_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_folder_local(
+        &self,
+        kb_id: &str,
+        old_path: &str,
+        new_path: &str,
+        now_ms: i64,
+    ) -> CoreResult<()> {
+        let old_clean = old_path.trim_end_matches('/');
+        let new_clean = new_path.trim_end_matches('/');
+        if old_clean.is_empty() || new_clean.is_empty() || old_clean == new_clean {
+            return Ok(());
+        }
+        let prefix = format!("{old_clean}/%");
+        let tx = self.conn.unchecked_transaction()?;
+        let affected: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT path, account_id FROM folders WHERE kb_id = ?1 AND (path = ?2 OR path LIKE ?3)",
+            )?;
+            let rows = stmt
+                .query_map(params![kb_id, old_clean, prefix], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (p, acc) in affected {
+            let target = if p == old_clean {
+                new_clean.to_string()
+            } else {
+                format!("{new_clean}{}", &p[old_clean.len()..])
+            };
+            let name = target.rsplit('/').next().unwrap_or(&target).to_string();
+            let parent_path = target
+                .rsplit_once('/')
+                .map(|(par, _)| if par.is_empty() { "/" } else { par })
+                .unwrap_or("/")
+                .to_string();
+            tx.execute(
+                "DELETE FROM folders WHERE kb_id = ?1 AND path = ?2",
+                params![kb_id, p],
+            )?;
+            tx.execute(
+                "INSERT INTO folders (kb_id, path, account_id, name, parent_path, updated_at, is_deleted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                 ON CONFLICT(kb_id, path) DO UPDATE SET
+                   name = excluded.name, parent_path = excluded.parent_path,
+                   updated_at = excluded.updated_at, is_deleted = 0",
+                params![kb_id, target, acc, name, parent_path, now_ms],
+            )?;
+        }
+        let note_prefix = format!("{old_clean}/%");
+        tx.execute(
+            "UPDATE notes SET folder_path = ?3, updated_at = ?4
+             WHERE kb_id = ?1 AND folder_path = ?2",
+            params![kb_id, old_clean, new_clean, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE notes SET folder_path = ?3 || substr(folder_path, ?4), updated_at = ?5
+             WHERE kb_id = ?1 AND folder_path LIKE ?2",
+            params![kb_id, note_prefix, new_clean, (old_clean.len() + 1) as i64, now_ms],
+        )?;
+        // Refresh notes_fts.folder_path for notes moved under the renamed folder.
+        let new_prefix = format!("{new_clean}/%");
+        let moved_notes: Vec<(String, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT n.note_id, n.title, COALESCE(b.body, ''), n.folder_path
+                 FROM notes n
+                 LEFT JOIN note_bodies b ON b.kb_id = n.kb_id AND b.note_id = n.note_id
+                 WHERE n.kb_id = ?1 AND (n.folder_path = ?2 OR n.folder_path LIKE ?3)",
+            )?;
+            let rows = stmt
+                .query_map(params![kb_id, new_clean, new_prefix], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (nid, title, body, fpath) in moved_notes {
+            let tag_names: String = {
+                let mut tstmt = tx.prepare(
+                    "SELECT tag_id FROM note_tags WHERE kb_id = ?1 AND note_id = ?2 ORDER BY tag_id",
+                )?;
+                let tids: Vec<String> = tstmt
+                    .query_map(params![kb_id, nid], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                tids.join(" ")
+            };
+            tx.execute(
+                "DELETE FROM notes_fts WHERE kb_id = ?1 AND note_id = ?2",
+                params![kb_id, nid],
+            )?;
+            tx.execute(
+                "INSERT INTO notes_fts (kb_id, note_id, title, body_text, folder_path, tag_names)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![kb_id, nid, title, body, fpath, tag_names],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_folder_local(&self, kb_id: &str, path: &str, now_ms: i64) -> CoreResult<()> {
+        let clean = path.trim_end_matches('/');
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let prefix = format!("{clean}/%");
+        self.conn.execute(
+            "UPDATE folders SET is_deleted = 1, updated_at = ?4
+             WHERE kb_id = ?1 AND (path = ?2 OR path LIKE ?3)",
+            params![kb_id, clean, prefix, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_tag_local(&self, kb_id: &str, tag_id: &str) -> CoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM note_tags WHERE kb_id = ?1 AND tag_id = ?2",
+            params![kb_id, tag_id],
+        )?;
+        tx.execute(
+            "UPDATE tags SET is_deleted = 1 WHERE kb_id = ?1 AND tag_id = ?2",
+            params![kb_id, tag_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks local zombie folders/tags as deleted when absent from a full remote snapshot.
+    pub fn reconcile_folders_and_tags(
+        &self,
+        kb_id: &str,
+        remote_folder_paths: &[String],
+        remote_tag_ids: &[String],
+        now_ms: i64,
+    ) -> CoreResult<()> {
+        let local_folders = self.list_folders(kb_id)?;
+        for f in local_folders {
+            if !remote_folder_paths.iter().any(|p| p == &f.path) {
+                let pending: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM pending_ops WHERE kb_id = ?1 AND entity_type = 'folder' AND entity_id = ?2 LIMIT 1",
+                        params![kb_id, f.path],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if pending.is_none() {
+                    self.conn.execute(
+                        "UPDATE folders SET is_deleted = 1, updated_at = ?3 WHERE kb_id = ?1 AND path = ?2",
+                        params![kb_id, f.path, now_ms],
+                    )?;
+                }
+            }
+        }
+        let local_tags = self.list_tags(kb_id)?;
+        for t in local_tags {
+            if !remote_tag_ids.iter().any(|id| id == &t.tag_id) {
+                let pending: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM pending_ops WHERE kb_id = ?1 AND entity_type = 'tag' AND entity_id = ?2 LIMIT 1",
+                        params![kb_id, t.tag_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if pending.is_none() {
+                    self.conn.execute(
+                        "UPDATE tags SET is_deleted = 1 WHERE kb_id = ?1 AND tag_id = ?2",
+                        params![kb_id, t.tag_id],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn index_note_fts(
         &self,
         kb_id: &str,
@@ -699,11 +1095,17 @@ impl LocalStore {
         if trimmed.chars().count() < 3 {
             let pattern = format!("%{}%", trimmed);
             let sql = if kb_id.is_some() {
-                "SELECT kb_id, note_id, title, folder_path, substr(body_text, 1, 140)
-                 FROM notes_fts WHERE kb_id = ?1 AND (title LIKE ?2 OR body_text LIKE ?2) LIMIT ?3"
+                "SELECT f.kb_id, f.note_id, f.title, f.folder_path, substr(f.body_text, 1, 140)
+                 FROM notes_fts f
+                 INNER JOIN notes n ON n.kb_id = f.kb_id AND n.note_id = f.note_id
+                 WHERE n.is_deleted = 0 AND f.kb_id = ?1 AND (f.title LIKE ?2 OR f.body_text LIKE ?2)
+                 LIMIT ?3"
             } else {
-                "SELECT kb_id, note_id, title, folder_path, substr(body_text, 1, 140)
-                 FROM notes_fts WHERE title LIKE ?1 OR body_text LIKE ?1 LIMIT ?2"
+                "SELECT f.kb_id, f.note_id, f.title, f.folder_path, substr(f.body_text, 1, 140)
+                 FROM notes_fts f
+                 INNER JOIN notes n ON n.kb_id = f.kb_id AND n.note_id = f.note_id
+                 WHERE n.is_deleted = 0 AND (f.title LIKE ?1 OR f.body_text LIKE ?1)
+                 LIMIT ?2"
             };
             let mut stmt = self.conn.prepare(sql)?;
             let map_row = |r: &rusqlite::Row<'_>| {
@@ -731,11 +1133,17 @@ impl LocalStore {
         }
 
         let sql = if kb_id.is_some() {
-            "SELECT kb_id, note_id, title, folder_path, snippet(notes_fts, 3, '[', ']', '…', 20)
-             FROM notes_fts WHERE kb_id = ?1 AND notes_fts MATCH ?2 LIMIT ?3"
+            "SELECT f.kb_id, f.note_id, f.title, f.folder_path, snippet(notes_fts, 3, '[', ']', '…', 20)
+             FROM notes_fts f
+             INNER JOIN notes n ON n.kb_id = f.kb_id AND n.note_id = f.note_id
+             WHERE n.is_deleted = 0 AND f.kb_id = ?1 AND notes_fts MATCH ?2
+             LIMIT ?3"
         } else {
-            "SELECT kb_id, note_id, title, folder_path, snippet(notes_fts, 3, '[', ']', '…', 20)
-             FROM notes_fts WHERE notes_fts MATCH ?1 LIMIT ?2"
+            "SELECT f.kb_id, f.note_id, f.title, f.folder_path, snippet(notes_fts, 3, '[', ']', '…', 20)
+             FROM notes_fts f
+             INNER JOIN notes n ON n.kb_id = f.kb_id AND n.note_id = f.note_id
+             WHERE n.is_deleted = 0 AND notes_fts MATCH ?1
+             LIMIT ?2"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let map_row = |r: &rusqlite::Row<'_>| {

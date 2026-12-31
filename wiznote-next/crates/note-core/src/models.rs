@@ -204,6 +204,8 @@ pub struct NoteRecord {
     pub format: NoteFormat,
     pub body: String,
     pub remote_version: u64,
+    #[serde(default)]
+    pub body_version: u64,
     pub local_rev: u64,
     pub dirty: bool,
     pub conflict_of: Option<String>,

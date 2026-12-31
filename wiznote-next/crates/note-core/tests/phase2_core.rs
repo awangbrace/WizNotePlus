@@ -201,6 +201,7 @@ fn fts5_search_handles_cjk_and_special_chars() {
             format: NoteFormat::Md,
             body: "支持中文全文检索 CI/CD 与 C++ 兼容".to_string(),
             remote_version: 1,
+            body_version: 1,
             local_rev: 1,
             dirty: false,
             conflict_of: None,
@@ -358,6 +359,7 @@ fn convert_legacy_html_creates_md_copy_without_touching_original() {
             format: NoteFormat::HtmlLegacy,
             body: "<h1>标题</h1><p>正文内容</p>".to_string(),
             remote_version: 1,
+            body_version: 1,
             local_rev: 1,
             dirty: false,
             conflict_of: None,
@@ -389,4 +391,220 @@ fn convert_legacy_html_creates_md_copy_without_touching_original() {
     assert!(copy.body.contains("正文内容"));
     let orig = facade.get_note("kb-p", "legacy-1").unwrap().unwrap();
     assert_eq!(orig.format, NoteFormat::HtmlLegacy);
+}
+
+#[test]
+fn wizserver_unwrap_md_html_roundtrip_and_raw_passthrough() {
+    use note_core::adapters::wizserver::WizServerAdapter;
+
+    let original = "# 标题\n\n* a < b && c > d\n* \"quoted\" 'single'";
+    let wrapped = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>t.md</title></head><body><pre>{}</pre></body></html>",
+        original.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    );
+    assert_eq!(WizServerAdapter::unwrap_md_html(&wrapped), original);
+    assert_eq!(WizServerAdapter::unwrap_md_html(original), original);
+}
+
+#[test]
+fn wizserver_normalize_folder_path_strips_trailing_slash() {
+    use note_core::adapters::wizserver::WizServerAdapter;
+
+    assert_eq!(WizServerAdapter::normalize_folder_path("/"), "/");
+    assert_eq!(WizServerAdapter::normalize_folder_path(""), "/");
+    assert_eq!(WizServerAdapter::normalize_folder_path("/工作日志/2026/"), "/工作日志/2026");
+    assert_eq!(WizServerAdapter::normalize_folder_path("项目/WizNoteNext"), "/项目/WizNoteNext");
+    assert_eq!(WizServerAdapter::normalize_category("/工作日志/2026"), "/工作日志/2026/");
+}
+
+#[test]
+fn upsert_note_summary_empty_hash_preserves_existing_and_rekey_migrates_all_tables() {
+    use note_core::models::{NoteSummary, Tag};
+
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-p".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://mock".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc", &kb).unwrap();
+    store
+        .upsert_tag(&Tag {
+            kb_id: "kb-p".to_string(),
+            tag_id: "t1".to_string(),
+            account_id: "acc".to_string(),
+            name: "架构".to_string(),
+            parent_tag_id: None,
+            version: 1,
+            is_deleted: false,
+        })
+        .unwrap();
+    store
+        .save_local_note(&NoteRecord {
+            kb_id: "kb-p".to_string(),
+            note_id: "local-tmp-id".to_string(),
+            account_id: "acc".to_string(),
+            folder_path: "/项目".to_string(),
+            title: "新建笔记".to_string(),
+            format: NoteFormat::Md,
+            body: "需要迁移的正文内容".to_string(),
+            remote_version: 0,
+            body_version: 0,
+            local_rev: 1,
+            dirty: false,
+            conflict_of: None,
+            is_pinned: false,
+            is_deleted: false,
+            created_at: 100,
+            updated_at: 100,
+            last_opened_at: Some(200),
+            tag_ids: vec!["t1".to_string()],
+        })
+        .unwrap();
+
+    // Empty content_hash from summary sync must not wipe cached hash
+    store
+        .upsert_note_summary(
+            &NoteSummary {
+                kb_id: "kb-p".to_string(),
+                note_id: "local-tmp-id".to_string(),
+                account_id: "acc".to_string(),
+                folder_path: "/项目".to_string(),
+                title: "新建笔记".to_string(),
+                format: NoteFormat::Md,
+                remote_version: 1,
+                local_rev: 1,
+                dirty: false,
+                conflict_of: None,
+                is_pinned: false,
+                is_deleted: false,
+                updated_at: 101,
+                tag_ids: vec!["t1".to_string()],
+            },
+            "",
+        )
+        .unwrap();
+
+    // Rekey to server-assigned docGuid
+    store
+        .rekey_note_id("kb-p", "local-tmp-id", "srv-doc-guid", 3)
+        .unwrap();
+    assert!(store.get_note_record("kb-p", "local-tmp-id").unwrap().is_none());
+    let migrated = store
+        .get_note_record("kb-p", "srv-doc-guid")
+        .unwrap()
+        .expect("rekeyed note must exist");
+    assert_eq!(migrated.body, "需要迁移的正文内容");
+    assert_eq!(migrated.remote_version, 3);
+    assert_eq!(migrated.tag_ids, vec!["t1".to_string()]);
+    assert!(!migrated.dirty);
+    let hits = store.search_notes(Some("kb-p"), "迁移的正文", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].note_id, "srv-doc-guid");
+}
+
+#[test]
+fn search_notes_excludes_deleted_and_returns_restored() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-p".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://mock".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc", &kb).unwrap();
+    store
+        .save_local_note(&NoteRecord {
+            kb_id: "kb-p".to_string(),
+            note_id: "n-del".to_string(),
+            account_id: "acc".to_string(),
+            folder_path: "/".to_string(),
+            title: "回收站检索测试".to_string(),
+            format: NoteFormat::Md,
+            body: "关键词XYZ123正文".to_string(),
+            remote_version: 1,
+            body_version: 1,
+            local_rev: 1,
+            dirty: false,
+            conflict_of: None,
+            is_pinned: false,
+            is_deleted: false,
+            created_at: 1,
+            updated_at: 1,
+            last_opened_at: None,
+            tag_ids: vec![],
+        })
+        .unwrap();
+
+    assert_eq!(store.search_notes(Some("kb-p"), "XYZ123", 10).unwrap().len(), 1);
+    store.mark_note_deleted("kb-p", "n-del", true, 2, true).unwrap();
+    assert_eq!(store.search_notes(Some("kb-p"), "XYZ123", 10).unwrap().len(), 0);
+    store.mark_note_deleted("kb-p", "n-del", false, 3, true).unwrap();
+    assert_eq!(store.search_notes(Some("kb-p"), "XYZ123", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn wizserver_unwrap_md_html_ignores_prefix_and_unclosed_pre() {
+    use note_core::adapters::wizserver::WizServerAdapter;
+
+    let md_with_prefix = "Explain <prefix> tag usage";
+    assert_eq!(WizServerAdapter::unwrap_md_html(md_with_prefix), md_with_prefix);
+
+    let unclosed = "Text with <pre> without closing tag";
+    assert_eq!(WizServerAdapter::unwrap_md_html(unclosed), unclosed);
+}
+
+#[test]
+fn sha256_hex_bytes_hashes_raw_binary_without_utf8_corruption() {
+    use note_core::db::sha256_hex_bytes;
+
+    // Two distinct invalid UTF-8 byte sequences must yield distinct digests
+    let a = [0xffu8, 0xfe, 0x00, 0x01];
+    let b = [0x80u8, 0x81, 0x00, 0x01];
+    assert_ne!(sha256_hex_bytes(&a), sha256_hex_bytes(&b));
+}
+
+#[test]
+fn save_note_coalesces_pending_ops_and_rekey_updates_pending_entity_id() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-p".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://mock".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc", &kb).unwrap();
+    let facade = NoteCoreFacade::new(store, Arc::new(MockAdapter::default()));
+
+    let first = facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-p".to_string(),
+            note_id: Some("local-1".to_string()),
+            folder_path: "/".to_string(),
+            title: "草稿".to_string(),
+            body: "v1".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-p".to_string(),
+            note_id: Some(first.note_id.clone()),
+            folder_path: "/".to_string(),
+            title: "草稿".to_string(),
+            body: "v2".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    let ops = facade.list_pending_ops(Some("kb-p")).unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].op_type, "create");
+    assert!(ops[0].payload_json.contains("\"v2\""));
 }

@@ -1,7 +1,9 @@
 import { useEffect, useRef } from "react";
-import { EditorState } from "@codemirror/state";
+import { Annotation, EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { markdown } from "@codemirror/lang-markdown";
+
+const externalSyncAnnotation = Annotation.define<boolean>();
 
 interface CodeMirrorEditorProps {
   value: string;
@@ -30,7 +32,10 @@ export function CodeMirrorEditor({
         EditorState.readOnly.of(readOnly),
         keymap.of([]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (
+            update.docChanged &&
+            !update.transactions.some((tr) => tr.annotation(externalSyncAnnotation))
+          ) {
             onChangeRef.current(update.state.doc.toString());
           }
         }),
@@ -66,6 +71,7 @@ export function CodeMirrorEditor({
     if (current !== value) {
       view.dispatch({
         changes: { from: 0, to: current.length, insert: value },
+        annotations: externalSyncAnnotation.of(true),
       });
     }
   }, [value]);

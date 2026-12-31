@@ -88,6 +88,33 @@ export interface PendingOpRecord {
   last_error?: string | null;
 }
 
+export interface RevisionMeta {
+  rev_id: string;
+  version: number;
+  created_at: number;
+  author?: string | null;
+}
+
+export interface RemoteNoteBody {
+  kb_id: string;
+  note_id: string;
+  title: string;
+  folder_path: string;
+  format: NoteFormat;
+  body: string;
+  remote_version: number;
+  tag_ids: string[];
+  updated_at: number;
+}
+
+export interface RemoteResource {
+  kb_id: string;
+  note_id: string;
+  name: string;
+  sha256: string;
+  size: number;
+}
+
 interface RawNoteRecord {
   kb_id: string;
   note_id: string;
@@ -250,6 +277,90 @@ export async function flushPendingOps(): Promise<FlushReport> {
   }
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<FlushReport>("flush_pending_ops");
+}
+
+export async function retryPendingOp(opId: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("retry_pending_op", { opId });
+}
+
+export async function discardPendingOp(opId: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("discard_pending_op", { opId });
+}
+
+export async function renameFolderRemote(kbId: string, oldPath: string, newPath: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("rename_folder", { kbId, oldPath, newPath });
+}
+
+export async function deleteFolderRemote(kbId: string, path: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("delete_folder", { kbId, path });
+}
+
+export async function upsertTagRemote(
+  kbId: string,
+  tag: { tag_id?: string | null; name: string; parent_tag_id?: string | null }
+): Promise<TagItem | null> {
+  if (!isTauriEnv()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<TagItem>("upsert_tag", {
+    kbId,
+    tag: {
+      tag_id: tag.tag_id ?? null,
+      name: tag.name,
+      parent_tag_id: tag.parent_tag_id ?? null,
+    },
+  });
+}
+
+export async function deleteTagRemote(kbId: string, tagId: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("delete_tag", { kbId, tagId });
+}
+
+export async function listRevisions(kbId: string, noteId: string): Promise<RevisionMeta[]> {
+  if (!isTauriEnv()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<RevisionMeta[]>("list_revisions", { kbId, noteId });
+}
+
+export async function fetchRevision(
+  kbId: string,
+  noteId: string,
+  revId: string
+): Promise<RemoteNoteBody | null> {
+  if (!isTauriEnv()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<RemoteNoteBody>("fetch_revision", { kbId, noteId, revId });
+}
+
+export async function uploadResource(
+  kbId: string,
+  noteId: string,
+  name: string,
+  mimeType: string,
+  bytes: number[]
+): Promise<RemoteResource | null> {
+  if (!isTauriEnv()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<RemoteResource>("upload_resource", { kbId, noteId, name, mimeType, bytes });
+}
+
+export async function downloadResource(
+  kbId: string,
+  noteId: string,
+  name: string
+): Promise<number[]> {
+  if (!isTauriEnv()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<number[]>("download_resource", { kbId, noteId, name });
 }
 
 export async function searchNotes(

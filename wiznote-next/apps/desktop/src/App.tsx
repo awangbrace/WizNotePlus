@@ -2,29 +2,38 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
 import { FolderTree } from "./components/FolderTree";
 import { LoginModal } from "./components/LoginModal";
+import { PendingOpsModal } from "./components/PendingOpsModal";
+import { RevisionsModal } from "./components/RevisionsModal";
 import { WelcomeView } from "./components/WelcomeView";
-import { renderMarkdown, sanitizeLegacyHtml } from "./markdown/renderer";
+import { extractToc, renderMarkdown, sanitizeLegacyHtml } from "./markdown/renderer";
 import {
   convertLegacyCopyRemote,
   createFolderRemote,
   deleteNoteRemote,
+  discardPendingOp,
   fetchNote,
+  fetchRevision,
   flushPendingOps,
   isTauriEnv,
   listFolders,
   listKbs,
   listNotes,
   listPendingOps,
+  listRevisions,
   listTags,
   loginAccount,
   markNoteOpenedRemote,
   restoreNoteRemote,
+  retryPendingOp,
   saveNote,
+  searchNotes,
   syncKb,
   type FolderItem,
   type KnowledgeBase,
   type LoginPayload,
   type NoteItem,
+  type PendingOpRecord,
+  type RevisionMeta,
   type SessionInfo,
   type TagItem,
 } from "./services/coreBridge";
@@ -186,8 +195,17 @@ export function App() {
   const [viewMode, setViewMode] = useState<"split" | "edit" | "preview">("split");
   const [isSyncing, setIsSyncing] = useState(false);
   const [pendingOpsCount, setPendingOpsCount] = useState(0);
+  const [pendingOpsList, setPendingOpsList] = useState<PendingOpRecord[]>([]);
+  const [showPendingOps, setShowPendingOps] = useState(false);
+  const [showToc, setShowToc] = useState(false);
+  const [showRevisions, setShowRevisions] = useState(false);
+  const [revisions, setRevisions] = useState<RevisionMeta[]>([]);
+  const [revisionsLoading, setRevisionsLoading] = useState(false);
+  const [selectedRevId, setSelectedRevId] = useState<string | null>(null);
+  const [revPreviewBody, setRevPreviewBody] = useState("");
   const [syncMessage, setSyncMessage] = useState<string>("");
-  const saveTimerRef = useRef<number | null>(null);
+  const [ftsHitIds, setFtsHitIds] = useState<Set<string> | null>(null);
+  const saveTimersRef = useRef<Map<string, { timer: number; flush: () => void }>>(new Map());
 
   const isConnected = !session.isOfflineDemo && isTauriEnv();
   const personalKbId = kbs.find((k) => k.kind === "personal")?.kb_id ?? activeKbId;
@@ -225,13 +243,16 @@ export function App() {
         if (!n.tag_ids.includes(filter.tagId)) return false;
       }
       if (!q) return true;
+      if (isConnected && filter.kind !== "trash" && ftsHitIds !== null) {
+        return ftsHitIds.has(n.note_id);
+      }
       return (
         n.title.toLowerCase().includes(q) ||
         n.body.toLowerCase().includes(q) ||
         n.folder_path.toLowerCase().includes(q)
       );
     });
-  }, [kbNotesActive, kbNotesTrash, filter, searchQuery]);
+  }, [kbNotesActive, kbNotesTrash, filter, searchQuery, isConnected, ftsHitIds]);
 
   const activeNote =
     visibleNotes.find((n) => n.note_id === activeNoteId) ?? visibleNotes[0];
@@ -250,6 +271,11 @@ export function App() {
     return renderMarkdown(activeNote.body, { breaks });
   }, [activeNote, breaks]);
 
+  const tocItems = useMemo(() => {
+    if (!activeNote || activeNote.format !== "md") return [];
+    return extractToc(activeNote.body);
+  }, [activeNote]);
+
   const activeFilterLabel = useMemo(() => {
     if (filter.kind === "trash") return "回收站";
     if (filter.kind === "tag") {
@@ -260,10 +286,36 @@ export function App() {
   }, [filter, kbTags]);
 
   useEffect(() => {
+    const q = searchQuery.trim();
+    if (!isConnected || !q || filter.kind === "trash") {
+      setFtsHitIds(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void searchNotes(activeKbId, q)
+        .then((hits) => {
+          if (!cancelled) {
+            setFtsHitIds(new Set(hits.map((h) => h.note_id)));
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setFtsHitIds(null);
+        });
+    }, 180);
     return () => {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isConnected, activeKbId, searchQuery, filter.kind]);
+
+  useEffect(() => {
+    return () => {
+      for (const entry of saveTimersRef.current.values()) {
+        window.clearTimeout(entry.timer);
+        entry.flush();
       }
+      saveTimersRef.current.clear();
     };
   }, []);
 
@@ -363,7 +415,19 @@ export function App() {
           setTags((prev) => prev.filter((t) => t.kb_id === firstKb));
           setNotes(loadedNotes);
           if (loadedNotes.length > 0) {
-            setActiveNoteId(loadedNotes[0].note_id);
+            const firstNoteId = loadedNotes[0].note_id;
+            setActiveNoteId(firstNoteId);
+            void fetchNote(firstKb, firstNoteId)
+              .then((fetched) => {
+                if (fetched) {
+                  setNotes((prev) =>
+                    prev.map((n) =>
+                      n.kb_id === firstKb && n.note_id === firstNoteId ? fetched : n
+                    )
+                  );
+                }
+              })
+              .catch(() => {});
           }
           setShowWelcome(loadedNotes.length === 0);
           setSyncMessage(
@@ -492,10 +556,13 @@ export function App() {
       )
     );
     if (isConnected) {
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
+      const key = `${snapshot.kb_id}::${snapshot.note_id}`;
+      const existingTimer = saveTimersRef.current.get(key);
+      if (existingTimer) {
+        window.clearTimeout(existingTimer.timer);
       }
-      saveTimerRef.current = window.setTimeout(() => {
+      const flush = () => {
+        saveTimersRef.current.delete(key);
         void saveNote({ ...snapshot, body: next })
           .then(() => listPendingOps())
           .then((ops) => {
@@ -503,7 +570,9 @@ export function App() {
             setSyncMessage("已本地落盘，待同步队列已更新");
           })
           .catch((err) => setSyncMessage(`本地保存失败：${String(err)}`));
-      }, 600);
+      };
+      const timer = window.setTimeout(flush, 600);
+      saveTimersRef.current.set(key, { timer, flush });
     }
   };
 
@@ -695,7 +764,29 @@ export function App() {
         </div>
         <div className="active-folder-hint">
           {activeKb.name} / {activeFilterLabel}
-          {pendingOpsCount > 0 && ` · 待同步 ${pendingOpsCount}`}
+          {pendingOpsCount > 0 && (
+            <button
+              type="button"
+              style={{
+                marginLeft: 6,
+                background: "none",
+                border: "none",
+                color: "#2563eb",
+                cursor: "pointer",
+                padding: 0,
+                fontSize: "inherit",
+              }}
+              onClick={() => {
+                void listPendingOps().then((ops) => {
+                  setPendingOpsList(ops);
+                  setPendingOpsCount(ops.length);
+                  setShowPendingOps(true);
+                });
+              }}
+            >
+              · 待同步 {pendingOpsCount}
+            </button>
+          )}
           {syncMessage && ` · ${syncMessage}`}
         </div>
         <div className="note-list">
@@ -766,7 +857,7 @@ export function App() {
                     className="btn-account"
                     disabled={isSyncing}
                     onClick={() => {
-                      void (pendingOpsCount > 0 ? flushPendingOps().then(() => handleSyncActiveKb()) : handleSyncActiveKb());
+                      void handleSyncActiveKb();
                     }}
                   >
                     {isSyncing ? "同步中…" : pendingOpsCount > 0 ? `同步 (${pendingOpsCount})` : "同步"}
@@ -779,6 +870,33 @@ export function App() {
                     onClick={handleMoveToTrash}
                   >
                     删除
+                  </button>
+                )}
+                {activeNote && activeNote.format === "md" && (
+                  <button
+                    type="button"
+                    className={`btn-account ${showToc ? "active" : ""}`}
+                    onClick={() => setShowToc((v) => !v)}
+                  >
+                    大纲
+                  </button>
+                )}
+                {activeNote && isConnected && (
+                  <button
+                    type="button"
+                    className="btn-account"
+                    onClick={() => {
+                      setShowRevisions(true);
+                      setRevisionsLoading(true);
+                      setSelectedRevId(null);
+                      setRevPreviewBody("");
+                      void listRevisions(activeNote.kb_id, activeNote.note_id)
+                        .then((list) => setRevisions(list))
+                        .catch((err) => setSyncMessage(`加载历史失败：${String(err)}`))
+                        .finally(() => setRevisionsLoading(false));
+                    }}
+                  >
+                    历史
                   </button>
                 )}
                 <label className="breaks-toggle" title="关闭为严格 CommonMark；开启为单换行直接 <br>">
@@ -828,7 +946,7 @@ export function App() {
               </div>
             )}
 
-            <div className={`workspace mode-${viewMode}`}>
+            <div className={`workspace mode-${viewMode}`} style={{ position: "relative" }}>
               {viewMode !== "preview" && activeNote && (
                 <div className="pane-editor">
                   <CodeMirrorEditor
@@ -838,11 +956,58 @@ export function App() {
                   />
                 </div>
               )}
-              {viewMode !== "edit" && activeNote && (
-                <div
-                  className="pane-preview markdown-body"
-                  dangerouslySetInnerHTML={{ __html: previewHtml }}
+              {viewMode !== "edit" && activeNote && activeNote.format === "html_legacy" ? (
+                <iframe
+                  className="pane-preview legacy-iframe"
+                  title={`旧版 HTML 预览：${activeNote.title}`}
+                  sandbox=""
+                  srcDoc={`<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:system-ui,-apple-system,sans-serif;line-height:1.65;color:#1f2937;padding:20px 24px;margin:0;word-break:break-word;}img{max-width:100%;height:auto;}pre{overflow-x:auto;background:#f3f4f6;padding:12px;border-radius:6px;}</style></head><body>${previewHtml}</body></html>`}
+                  style={{ border: "none", width: "100%", height: "100%", background: "#fff" }}
                 />
+              ) : (
+                viewMode !== "edit" && activeNote && (
+                  <div
+                    className="pane-preview markdown-body"
+                    dangerouslySetInnerHTML={{ __html: previewHtml }}
+                  />
+                )
+              )}
+              {showToc && tocItems.length > 0 && (
+                <aside
+                  className="toc-panel"
+                  style={{
+                    width: 220,
+                    borderLeft: "1px solid #e5e7eb",
+                    background: "#fafafa",
+                    padding: "12px 10px",
+                    overflowY: "auto",
+                    fontSize: 12,
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ fontWeight: 600, marginBottom: 8, color: "#374151" }}>文档大纲</div>
+                  {tocItems.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        paddingLeft: (item.level - 1) * 12,
+                        paddingTop: 4,
+                        paddingBottom: 4,
+                        cursor: "pointer",
+                        color: "#4b5563",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                      title={item.text}
+                      onClick={() => {
+                        document.getElementById(item.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }}
+                    >
+                      {item.text}
+                    </div>
+                  ))}
+                </aside>
               )}
             </div>
           </>
@@ -854,6 +1019,61 @@ export function App() {
           onLogin={handleLogin}
           onCancel={() => setShowLogin(false)}
           initialServerUrl={session.isOfflineDemo ? "" : session.serverUrl}
+        />
+      )}
+      {showPendingOps && (
+        <PendingOpsModal
+          ops={pendingOpsList}
+          onRetry={(opId) => {
+            void retryPendingOp(opId)
+              .then(() => listPendingOps())
+              .then((ops) => {
+                setPendingOpsList(ops);
+                setPendingOpsCount(ops.length);
+              });
+          }}
+          onDiscard={(opId) => {
+            void discardPendingOp(opId)
+              .then(() => listPendingOps())
+              .then((ops) => {
+                setPendingOpsList(ops);
+                setPendingOpsCount(ops.length);
+              });
+          }}
+          onFlushAll={() => {
+            void flushPendingOps()
+              .then(() => listPendingOps())
+              .then((ops) => {
+                setPendingOpsList(ops);
+                setPendingOpsCount(ops.length);
+                return refreshKbFromCore(activeKbId);
+              })
+              .catch((err) => setSyncMessage(`同步队列失败：${String(err)}`));
+          }}
+          onClose={() => setShowPendingOps(false)}
+        />
+      )}
+      {showRevisions && activeNote && (
+        <RevisionsModal
+          noteTitle={activeNote.title}
+          revisions={revisions}
+          loading={revisionsLoading}
+          selectedRevId={selectedRevId}
+          previewBody={revPreviewBody}
+          canRestore={!isReadOnly}
+          onSelectRevision={(revId) => {
+            setSelectedRevId(revId);
+            void fetchRevision(activeNote.kb_id, activeNote.note_id, revId)
+              .then((snap) => setRevPreviewBody(snap?.body ?? ""))
+              .catch((err) => setSyncMessage(`拉取快照失败：${String(err)}`));
+          }}
+          onRestoreRevision={() => {
+            if (!revPreviewBody || isReadOnly) return;
+            handleBodyChange(revPreviewBody);
+            setShowRevisions(false);
+            setSyncMessage("已恢复所选历史版本到本地编辑区");
+          }}
+          onClose={() => setShowRevisions(false)}
         />
       )}
     </div>

@@ -62,21 +62,81 @@ impl WizServerAdapter {
         }
     }
 
+    /// Outgoing HTTP category format required by `wizserver` (leading & trailing slash).
     pub fn normalize_category(path: &str) -> String {
-        let trimmed = path.trim();
-        if trimmed.is_empty() || trimmed == "/" {
-            return "/".to_string();
-        }
-        let with_leading = if trimmed.starts_with('/') {
-            trimmed.to_string()
+        let normalized = Self::normalize_folder_path(path);
+        if normalized == "/" {
+            "/".to_string()
         } else {
-            format!("/{trimmed}")
-        };
-        if with_leading.ends_with('/') {
-            with_leading
-        } else {
-            format!("{with_leading}/")
+            format!("{normalized}/")
         }
+    }
+
+    /// Canonical internal folder path format (leading slash, no trailing slash except root `/`).
+    pub fn normalize_folder_path(path: &str) -> String {
+        let parts: Vec<&str> = path
+            .trim()
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
+
+    /// Unwraps the `<!DOCTYPE html>...<body><pre>...</pre></body></html>` shell used when
+    /// storing standard Markdown inside `wizserver`, and unescapes HTML entities.
+    /// Requires a strict `<pre>` / `<pre ...>` opening tag AND a matching `</pre>` closing tag
+    /// so plain Markdown containing `<prefix>` or unclosed `<pre` is returned verbatim.
+    pub fn unwrap_md_html(raw_html: &str) -> String {
+        let lower = raw_html.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find("<pre") {
+            let pre_open = search_from + rel;
+            let next_byte = bytes.get(pre_open + 4).copied();
+            let valid_tag_boundary =
+                matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n'));
+            if valid_tag_boundary {
+                let after_open = &raw_html[pre_open..];
+                if let Some(gt) = after_open.find('>') {
+                    let inner_start = pre_open + gt + 1;
+                    let inner_lower = &lower[inner_start..];
+                    if let Some(close_rel) = inner_lower.rfind("</pre>") {
+                        let inner_end = inner_start + close_rel;
+                        let inner = &raw_html[inner_start..inner_end];
+                        return Self::unescape_html_entities(inner);
+                    }
+                }
+                break;
+            }
+            search_from = pre_open + 4;
+        }
+        raw_html.to_string()
+    }
+
+    fn percent_encode_segment(seg: &str) -> String {
+        let mut out = String::with_capacity(seg.len());
+        for b in seg.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn unescape_html_entities(s: &str) -> String {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&amp;", "&")
     }
 
     /// Extracts bare filenames referenced under `index_files/` for `wizserver` save payloads.
@@ -282,19 +342,24 @@ impl SyncAdapter for WizServerAdapter {
             .error_for_status()?
             .json()
             .await?;
+        Self::ensure_wiz_ok(&folders_resp, "pull_changes folders failed")?;
         if let Some(arr) = folders_resp.get("result").and_then(|v| v.as_array()) {
             for item in arr {
                 let Some(path) = item.as_str() else { continue };
-                let clean = path.trim_end_matches('/');
-                let name = clean.rsplit('/').next().unwrap_or(clean).to_string();
-                let parent_path = clean
+                let normalized = Self::normalize_folder_path(path);
+                let name = if normalized == "/" {
+                    "/".to_string()
+                } else {
+                    normalized.rsplit('/').next().unwrap_or(&normalized).to_string()
+                };
+                let parent_path = normalized
                     .rsplit_once('/')
                     .map(|(p, _)| if p.is_empty() { "/" } else { p })
                     .unwrap_or("/")
                     .to_string();
                 batch.folders.push(Folder {
                     kb_id: kb.kb_id.clone(),
-                    path: if clean.is_empty() { "/".to_string() } else { clean.to_string() },
+                    path: normalized,
                     account_id: session.account_id.clone(),
                     name,
                     parent_path,
@@ -315,6 +380,7 @@ impl SyncAdapter for WizServerAdapter {
             .error_for_status()?
             .json()
             .await?;
+        Self::ensure_wiz_ok(&tags_resp, "pull_changes tags failed")?;
         if let Some(arr) = tags_resp.get("result").and_then(|v| v.as_array()) {
             for item in arr {
                 let Some(tag_id) = item.get("tagGuid").and_then(|v| v.as_str()) else {
@@ -355,6 +421,7 @@ impl SyncAdapter for WizServerAdapter {
                 .error_for_status()?
                 .json()
                 .await?;
+            Self::ensure_wiz_ok(&notes_resp, "pull_changes notes failed")?;
             let Some(arr) = notes_resp.get("result").and_then(|v| v.as_array()) else {
                 break;
             };
@@ -386,7 +453,7 @@ impl SyncAdapter for WizServerAdapter {
                     kb_id: kb.kb_id.clone(),
                     note_id: note_id.to_string(),
                     account_id: session.account_id.clone(),
-                    folder_path: Self::normalize_category(
+                    folder_path: Self::normalize_folder_path(
                         item.get("category").and_then(|v| v.as_str()).unwrap_or("/"),
                     ),
                     title: title.to_string(),
@@ -426,6 +493,7 @@ impl SyncAdapter for WizServerAdapter {
                 .error_for_status()?
                 .json()
                 .await?;
+            Self::ensure_wiz_ok(&del_resp, "pull_changes deleted failed")?;
             let Some(arr) = del_resp.get("result").and_then(|v| v.as_array()) else {
                 break;
             };
@@ -503,25 +571,109 @@ impl SyncAdapter for WizServerAdapter {
         Self::ensure_wiz_ok(&resp, "rename_folder failed")
     }
 
-    async fn delete_folder(&self, _session: &Session, kb: &RemoteKb, _path: &str) -> CoreResult<()> {
+    async fn delete_folder(&self, session: &Session, kb: &RemoteKb, path: &str) -> CoreResult<()> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::delete_folder"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let category = Self::normalize_category(path);
+        let url = format!("{kb_base}/ks/category/delete/{}", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .delete(&url)
+            .header("X-Wiz-Token", &session.token)
+            .query(&[("category", category)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "delete_folder failed")
     }
 
-    async fn upsert_tag(&self, _session: &Session, kb: &RemoteKb, _tag: &TagUpsert) -> CoreResult<Tag> {
+    async fn upsert_tag(&self, session: &Session, kb: &RemoteKb, tag: &TagUpsert) -> CoreResult<Tag> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::upsert_tag"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let (resp, fallback_id) = if let Some(ref tid) = tag.tag_id.as_deref().filter(|s| !s.is_empty()) {
+            let url = format!("{kb_base}/ks/tag/modify/{}/{tid}", kb.kb_id);
+            let r: serde_json::Value = self
+                .current_client()
+                .put(&url)
+                .header("X-Wiz-Token", &session.token)
+                .json(&serde_json::json!({
+                    "tagGuid": tid,
+                    "name": tag.name,
+                    "parentGuid": tag.parent_tag_id.as_deref().unwrap_or(""),
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            (r, (*tid).to_string())
+        } else {
+            let url = format!("{kb_base}/ks/tag/create/{}", kb.kb_id);
+            let r: serde_json::Value = self
+                .current_client()
+                .post(&url)
+                .header("X-Wiz-Token", &session.token)
+                .json(&serde_json::json!({
+                    "name": tag.name,
+                    "parentGuid": tag.parent_tag_id.as_deref().unwrap_or(""),
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            (r, String::new())
+        };
+        Self::ensure_wiz_ok(&resp, "upsert_tag failed")?;
+        let res = resp.get("result").cloned().unwrap_or(serde_json::Value::Null);
+        let tag_id = res
+            .get("tagGuid")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or(fallback_id);
+        Ok(Tag {
+            kb_id: kb.kb_id.clone(),
+            tag_id,
+            account_id: session.account_id.clone(),
+            name: res
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&tag.name)
+                .to_string(),
+            parent_tag_id: res
+                .get("parentGuid")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| tag.parent_tag_id.clone()),
+            version: res.get("version").and_then(|v| v.as_i64()).unwrap_or(0),
+            is_deleted: false,
+        })
     }
 
-    async fn delete_tag(&self, _session: &Session, kb: &RemoteKb, _tag_id: &str) -> CoreResult<()> {
+    async fn delete_tag(&self, session: &Session, kb: &RemoteKb, tag_id: &str) -> CoreResult<()> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::delete_tag"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/tag/delete/{}/{tag_id}", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .delete(&url)
+            .header("X-Wiz-Token", &session.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "delete_tag failed")
     }
 
     async fn fetch_note(
@@ -556,11 +708,15 @@ impl SyncAdapter for WizServerAdapter {
         } else {
             NoteFormat::HtmlLegacy
         };
-        let html = resp
+        let raw_html = resp
             .get("html")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
+        let body = if format == NoteFormat::Md {
+            Self::unwrap_md_html(raw_html)
+        } else {
+            raw_html.to_string()
+        };
         let tag_ids = info
             .get("tags")
             .and_then(|v| v.as_str())
@@ -575,11 +731,11 @@ impl SyncAdapter for WizServerAdapter {
             kb_id: kb.kb_id.clone(),
             note_id: note_id.to_string(),
             title,
-            folder_path: Self::normalize_category(
+            folder_path: Self::normalize_folder_path(
                 info.get("category").and_then(|v| v.as_str()).unwrap_or("/"),
             ),
             format,
-            body: html,
+            body,
             remote_version: info.get("version").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
             tag_ids,
             updated_at: info.get("modified").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -692,52 +848,204 @@ impl SyncAdapter for WizServerAdapter {
         Self::ensure_wiz_ok(&resp, "delete_note failed")
     }
 
-    async fn restore_note(&self, _session: &Session, kb: &RemoteKb, _note_id: &str) -> CoreResult<()> {
+    async fn restore_note(&self, session: &Session, kb: &RemoteKb, note_id: &str) -> CoreResult<()> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::restore_note"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/deleted/restore/{}/{note_id}", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .post(&url)
+            .header("X-Wiz-Token", &session.token)
+            .json(&serde_json::json!({
+                "kbGuid": kb.kb_id,
+                "docGuid": note_id,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "restore_note failed")
     }
 
     async fn upload_resource(
         &self,
-        _session: &Session,
+        session: &Session,
         kb: &RemoteKb,
-        _note_id: &str,
-        _res: ResourceUpload,
+        note_id: &str,
+        res: ResourceUpload,
     ) -> CoreResult<RemoteResource> {
         if kb.is_read_only {
             return Err(CoreError::ReadOnlyKb(kb.kb_id.clone()));
         }
-        Err(CoreError::Unimplemented("WizServerAdapter::upload_resource"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/resource/upload/{}/{note_id}", kb.kb_id);
+        let size = res.bytes.len() as u64;
+        let part = reqwest::multipart::Part::bytes(res.bytes)
+            .file_name(res.name.clone())
+            .mime_str(&res.mime_type)
+            .map_err(|e| CoreError::Server { code: -1, message: e.to_string() })?;
+        let form = reqwest::multipart::Form::new()
+            .text("kbGuid", kb.kb_id.clone())
+            .text("docGuid", note_id.to_string())
+            .part("data", part);
+        let resp: serde_json::Value = self
+            .current_client()
+            .post(&url)
+            .header("X-Wiz-Token", &session.token)
+            .multipart(form)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "upload_resource failed")?;
+        let name = resp
+            .get("result")
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&res.name)
+            .to_string();
+        Ok(RemoteResource {
+            kb_id: kb.kb_id.clone(),
+            note_id: note_id.to_string(),
+            name,
+            sha256: res.sha256,
+            size,
+        })
     }
 
     async fn download_resource(
         &self,
-        _session: &Session,
-        _kb: &RemoteKb,
-        _note_id: &str,
-        _name: &str,
+        session: &Session,
+        kb: &RemoteKb,
+        note_id: &str,
+        name: &str,
     ) -> CoreResult<Vec<u8>> {
-        Err(CoreError::Unimplemented("WizServerAdapter::download_resource"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let encoded = Self::percent_encode_segment(name);
+        let url = format!(
+            "{kb_base}/ks/note/view/{}/{note_id}/index_files/{encoded}",
+            kb.kb_id
+        );
+        let bytes = self
+            .current_client()
+            .get(&url)
+            .header("X-Wiz-Token", &session.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        Ok(bytes.to_vec())
     }
 
     async fn list_revisions(
         &self,
-        _session: &Session,
-        _kb: &RemoteKb,
-        _note_id: &str,
+        session: &Session,
+        kb: &RemoteKb,
+        note_id: &str,
     ) -> CoreResult<Vec<RevisionMeta>> {
-        Err(CoreError::Unimplemented("WizServerAdapter::list_revisions"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/history/list/{}/{note_id}", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .get(&url)
+            .header("X-Wiz-Token", &session.token)
+            .query(&[("objType", "document"), ("objGuid", note_id)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "list_revisions failed")?;
+        let mut out = Vec::new();
+        if let Some(arr) = resp.get("result").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(rev_id) = item
+                    .get("version")
+                    .or_else(|| item.get("revId"))
+                    .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string())))
+                else {
+                    continue;
+                };
+                let version = item
+                    .get("version")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0);
+                out.push(RevisionMeta {
+                    rev_id,
+                    version,
+                    created_at: item
+                        .get("modified")
+                        .or_else(|| item.get("created"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    author: item
+                        .get("author")
+                        .or_else(|| item.get("userId"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn fetch_revision(
         &self,
-        _session: &Session,
-        _kb: &RemoteKb,
-        _note_id: &str,
-        _rev_id: &str,
+        session: &Session,
+        kb: &RemoteKb,
+        note_id: &str,
+        rev_id: &str,
     ) -> CoreResult<RemoteNoteBody> {
-        Err(CoreError::Unimplemented("WizServerAdapter::fetch_revision"))
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/note/version/download/{}/{note_id}/{rev_id}", kb.kb_id);
+        let resp: serde_json::Value = self
+            .current_client()
+            .get(&url)
+            .header("X-Wiz-Token", &session.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "fetch_revision failed")?;
+        let info = resp.get("info").cloned().unwrap_or(serde_json::Value::Null);
+        let title = info
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let format = if title.to_lowercase().ends_with(".md") {
+            NoteFormat::Md
+        } else {
+            NoteFormat::HtmlLegacy
+        };
+        let raw_html = resp.get("html").and_then(|v| v.as_str()).unwrap_or("");
+        let body = if format == NoteFormat::Md {
+            Self::unwrap_md_html(raw_html)
+        } else {
+            raw_html.to_string()
+        };
+        Ok(RemoteNoteBody {
+            kb_id: kb.kb_id.clone(),
+            note_id: note_id.to_string(),
+            title,
+            folder_path: Self::normalize_folder_path(
+                info.get("category").and_then(|v| v.as_str()).unwrap_or("/"),
+            ),
+            format,
+            body,
+            remote_version: info
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0) as u64,
+            tag_ids: Vec::new(),
+            updated_at: info.get("modified").and_then(|v| v.as_i64()).unwrap_or(0),
+        })
     }
 }

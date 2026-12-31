@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS notes (
     title               TEXT NOT NULL,
     format              TEXT NOT NULL DEFAULT 'md' CHECK (format IN ('md', 'html_legacy')),
     remote_version      INTEGER NOT NULL DEFAULT 0,
+    body_version        INTEGER NOT NULL DEFAULT 0,
     local_rev           INTEGER NOT NULL DEFAULT 1,
     content_hash        TEXT NOT NULL DEFAULT '',
     dirty               INTEGER NOT NULL DEFAULT 0 CHECK (dirty IN (0, 1)),
