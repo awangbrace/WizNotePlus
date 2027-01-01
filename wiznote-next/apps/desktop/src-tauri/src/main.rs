@@ -105,16 +105,21 @@ async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionI
     };
     match serde_json::to_string_pretty(&persisted) {
         Ok(json) => {
-            if let Err(err) = std::fs::write(&state.session_file, json) {
-                eprintln!("failed to persist session.json: {err}");
+            let tmp_file = state.session_file.with_extension("json.tmp");
+            if let Err(err) = std::fs::write(&tmp_file, json) {
+                eprintln!("failed to write temp session file: {err}");
             } else {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let perms = std::fs::Permissions::from_mode(0o600);
-                    if let Err(err) = std::fs::set_permissions(&state.session_file, perms) {
+                    if let Err(err) = std::fs::set_permissions(&tmp_file, perms) {
                         eprintln!("failed to restrict session.json permissions: {err}");
                     }
+                }
+                if let Err(err) = std::fs::rename(&tmp_file, &state.session_file) {
+                    eprintln!("failed to atomically replace session.json: {err}");
+                    let _ = std::fs::remove_file(&tmp_file);
                 }
             }
         }
@@ -215,6 +220,14 @@ fn restore_note(state: State<'_, AppState>, kb_id: String, note_id: String) -> R
     state
         .core
         .restore_note(&kb_id, &note_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn purge_note(state: State<'_, AppState>, kb_id: String, note_id: String) -> Result<(), String> {
+    state
+        .core
+        .purge_note(&kb_id, &note_id)
         .map_err(|e| e.to_string())
 }
 
@@ -419,12 +432,20 @@ fn main() {
                 Arc::new(WizServerAdapter::new(None).expect("failed to init WizServerAdapter"));
             let core = NoteCoreFacade::new(store, adapter.clone());
             if let Ok(raw) = std::fs::read_to_string(&session_file) {
-                if let Ok(persisted) = serde_json::from_str::<PersistedSession>(&raw) {
-                    let _ = adapter.configure_tls(
-                        persisted.tls_ca_pem.as_deref(),
-                        persisted.trust_self_signed,
-                    );
-                    core.restore_session(persisted.session);
+                match serde_json::from_str::<PersistedSession>(&raw) {
+                    Ok(persisted) => {
+                        if let Err(err) = adapter.configure_tls(
+                            persisted.tls_ca_pem.as_deref(),
+                            persisted.trust_self_signed,
+                        ) {
+                            eprintln!("failed to restore TLS config: {err}");
+                        }
+                        core.restore_session(persisted.session);
+                    }
+                    Err(err) => {
+                        eprintln!("corrupt session.json ignored and removed: {err}");
+                        let _ = std::fs::remove_file(&session_file);
+                    }
                 }
             }
             app.manage(AppState {
@@ -450,6 +471,7 @@ fn main() {
             create_folder,
             delete_note,
             restore_note,
+            purge_note,
             convert_legacy_copy,
             list_pending_ops,
             flush_pending_ops,

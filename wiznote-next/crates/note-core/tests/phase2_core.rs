@@ -626,3 +626,81 @@ fn wizserver_unwrap_md_html_handles_div_shell_and_numeric_entities() {
     assert!(WizServerAdapter::looks_like_wiz_html(html));
     assert!(!WizServerAdapter::looks_like_wiz_html("# Plain Markdown\n<prefix>"));
 }
+
+
+#[test]
+fn convert_legacy_note_strips_style_and_script_blocks() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-personal".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://example.invalid".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc-1", &kb).unwrap();
+    store
+        .save_local_note(&NoteRecord {
+            kb_id: "kb-personal".to_string(),
+            note_id: "legacy-1".to_string(),
+            account_id: "acc-1".to_string(),
+            folder_path: "/Docs".to_string(),
+            title: "Old Note".to_string(),
+            format: NoteFormat::HtmlLegacy,
+            body: "<!doctype html><html><head><style id=\"wiz_custom_css\">body{font-size:12pt;}</style><script>alert(1)</script></head><body><div>Hello</div><div>World</div></body></html>".to_string(),
+            remote_version: 2,
+            body_version: 2,
+            local_rev: 1,
+            dirty: false,
+            conflict_of: None,
+            is_pinned: false,
+            is_deleted: false,
+            created_at: 100,
+            updated_at: 100,
+            last_opened_at: None,
+            tag_ids: vec![],
+        })
+        .unwrap();
+    let adapter = Arc::new(MockAdapter::default());
+    let facade = NoteCoreFacade::new(store, adapter);
+    let copy = facade
+        .convert_legacy_note_to_md_copy("kb-personal", "legacy-1", "kb-personal")
+        .unwrap();
+    assert!(!copy.body.contains("font-size"), "CSS leaked into converted Markdown: {}", copy.body);
+    assert!(!copy.body.contains("alert(1)"), "script leaked into converted Markdown: {}", copy.body);
+    assert!(copy.body.contains("Hello") && copy.body.contains("World"));
+}
+
+#[test]
+fn purge_note_removes_local_record_and_fts() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-personal".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://example.invalid".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc-1", &kb).unwrap();
+    let adapter = Arc::new(MockAdapter::default());
+    let facade = NoteCoreFacade::new(store, adapter);
+    let created = facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: None,
+            folder_path: "/".to_string(),
+            title: "TempTrash.md".to_string(),
+            body: "unique_purge_token_xyz".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    facade.delete_note("kb-personal", &created.note_id).unwrap();
+    facade.purge_note("kb-personal", &created.note_id).unwrap();
+    assert!(facade.get_note("kb-personal", &created.note_id).unwrap().is_none());
+    let hits = facade
+        .search_notes(Some("kb-personal"), "unique_purge_token_xyz", 10)
+        .unwrap();
+    assert!(hits.is_empty());
+}

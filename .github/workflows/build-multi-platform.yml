@@ -395,6 +395,32 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Setup Rust toolchain for Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wiznote-next -> target
+          key: android-note-core-jni
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build shared Rust note-core-jni (.so)
+        working-directory: wiznote-next
+        run: |
+          NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_HOME" ]; then
+            NDK_HOME="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          export ANDROID_NDK_HOME="$NDK_HOME"
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cargo ndk -P 26 -t arm64-v8a -t x86_64 -o ../android/app/src/main/jniLibs build --release -p note-core-jni
+          ls -lh ../android/app/src/main/jniLibs/*/libnote_core_jni.so
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

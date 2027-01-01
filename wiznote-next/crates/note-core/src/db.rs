@@ -563,6 +563,33 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Permanently removes a trashed note from local SQLite tables and FTS index.
+    pub fn purge_note_local(&self, kb_id: &str, note_id: &str) -> CoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM note_tags WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id],
+        )?;
+        tx.execute(
+            "DELETE FROM note_bodies WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id],
+        )?;
+        tx.execute(
+            "DELETE FROM resources WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id],
+        )?;
+        tx.execute(
+            "DELETE FROM notes_fts WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id],
+        )?;
+        tx.execute(
+            "DELETE FROM notes WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn mark_note_opened(&self, kb_id: &str, note_id: &str, now_ms: i64) -> CoreResult<()> {
         self.conn.execute(
             "UPDATE notes SET last_opened_at = ?3 WHERE kb_id = ?1 AND note_id = ?2",

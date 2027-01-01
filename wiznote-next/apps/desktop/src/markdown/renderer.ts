@@ -51,22 +51,36 @@ export function extractToc(src: string): TocItem[] {
 
 /** Lightweight offline syntax tokenizer for common languages (zero external deps). */
 function highlightCode(raw: string, lang: string): string {
-  const escaped = escapeHtml(raw);
-  if (!lang || /^(text|txt|plain)$/i.test(lang)) return escaped;
-  const tokenRe =
-    /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:const|let|var|function|return|if|else|for|while|switch|case|break|continue|import|export|from|default|class|interface|type|extends|implements|new|try|catch|finally|throw|async|await|fn|pub|struct|enum|impl|match|mut|ref|use|mod|crate|where|def|elif|pass|with|as|lambda|yield|True|False|None|true|false|null|undefined|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|ON|GROUP|ORDER|BY|LIMIT|AND|OR|NOT)\b|\b\d+(?:\.\d+)?\b)/g;
-  return escaped.replace(tokenRe, (m) => {
-    if (m.startsWith("//") || m.startsWith("/*") || (m.startsWith("#") && /^(py|python|sh|bash|zsh|yaml|yml|toml)$/i.test(lang))) {
-      return `<span class="tok-comment">${m}</span>`;
+  if (!lang || /^(text|txt|plain)$/i.test(lang)) return escapeHtml(raw);
+  const hashCommentLang = /^(py|python|sh|bash|zsh|shell|yaml|yml|toml|ruby|rb|perl|r)$/i.test(lang);
+  const tokenRe = hashCommentLang
+    ? /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:const|let|var|function|return|if|else|for|while|switch|case|break|continue|import|export|from|default|class|interface|type|extends|implements|new|try|catch|finally|throw|async|await|fn|pub|struct|enum|impl|match|mut|ref|use|mod|crate|where|def|elif|pass|with|as|lambda|yield|True|False|None|true|false|null|undefined|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|ON|GROUP|ORDER|BY|LIMIT|AND|OR|NOT)\b|\b\d+(?:\.\d+)?\b)/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:const|let|var|function|return|if|else|for|while|switch|case|break|continue|import|export|from|default|class|interface|type|extends|implements|new|try|catch|finally|throw|async|await|fn|pub|struct|enum|impl|match|mut|ref|use|mod|crate|where|def|elif|pass|with|as|lambda|yield|True|False|None|true|false|null|undefined|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|ON|GROUP|ORDER|BY|LIMIT|AND|OR|NOT)\b|\b\d+(?:\.\d+)?\b)/g;
+
+  let out = "";
+  let lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(raw)) !== null) {
+    if (m.index > lastIndex) {
+      out += escapeHtml(raw.slice(lastIndex, m.index));
     }
-    if (m.startsWith('"') || m.startsWith("'")) {
-      return `<span class="tok-str">${m}</span>`;
+    const tok = m[0];
+    const safeTok = escapeHtml(tok);
+    if (tok.startsWith("//") || tok.startsWith("/*") || (hashCommentLang && tok.startsWith("#"))) {
+      out += `<span class="tok-comment">${safeTok}</span>`;
+    } else if (tok.startsWith('"') || tok.startsWith("'")) {
+      out += `<span class="tok-str">${safeTok}</span>`;
+    } else if (/^\d/.test(tok)) {
+      out += `<span class="tok-num">${safeTok}</span>`;
+    } else {
+      out += `<span class="tok-kw">${safeTok}</span>`;
     }
-    if (/^\d/.test(m)) {
-      return `<span class="tok-num">${m}</span>`;
-    }
-    return `<span class="tok-kw">${m}</span>`;
-  });
+    lastIndex = m.index + tok.length;
+  }
+  if (lastIndex < raw.length) {
+    out += escapeHtml(raw.slice(lastIndex));
+  }
+  return out;
 }
 
 export function createMarkdownRenderer(options: RenderOptions): MarkdownIt {
@@ -270,8 +284,21 @@ export function renderMarkdown(src: string, options: RenderOptions): string {
     /&lt;div class=&quot;math-block&quot;&gt;([\s\S]*?)&lt;\/div&gt;/g,
     '<div class="math-block">$1</div>'
   );
-  // Highlight inline $...$ formulas safely outside code/pre tags.
-  html = html.replace(/(?<!\$)\$([^$\n<]{1,120})\$(?!\$)/g, '<span class="math-inline">$1</span>');
+  // Highlight inline $...$ formulas strictly outside <pre>, <code>, and HTML tags.
+  html = html
+    .split(/(<pre\b[\s\S]*?<\/pre>|<code\b[\s\S]*?<\/code>|<[^>]+>)/gi)
+    .map((segment, idx) => {
+      if (idx % 2 === 1) return segment;
+      return segment.replace(
+        /(?<!\$)\$(?!\s)([^$\n<]{1,120}?)(?<!\s)\$(?!\$)/g,
+        (full, inner: string) => {
+          // Avoid false positives on currency ranges like "$10 到 $20" or "$10 and $20".
+          if (/^\d+(?:\.\d+)?\s+/.test(inner)) return full;
+          return `<span class="math-inline">${inner}</span>`;
+        }
+      );
+    })
+    .join("");
   // Tag wikilink anchors cleanly for click interception.
   html = html.replace(
     /href="#wiz-wikilink:([^"]+)"/g,

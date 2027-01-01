@@ -24,9 +24,46 @@ fn backoff_delay_ms(retry_count: i64) -> i64 {
     (2_000_i64.saturating_mul(1_i64 << exp)).min(600_000)
 }
 
+fn strip_html_block(input: &str, tag: &str) -> String {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find(&open_pat) else {
+            result.push_str(rest);
+            break;
+        };
+        // Ensure `<style` is followed by whitespace, `>`, or `/` (not `<styled>`).
+        let after_open = start + open_pat.len();
+        let next_ch = rest.as_bytes().get(after_open).copied();
+        if !matches!(next_ch, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+            result.push_str(&rest[..after_open]);
+            rest = &rest[after_open..];
+            continue;
+        }
+        result.push_str(&rest[..start]);
+        let tail_lower = &lower[after_open..];
+        if let Some(end_rel) = tail_lower.find(&close_pat) {
+            rest = &rest[after_open + end_rel + close_pat.len()..];
+        } else if let Some(gt_rel) = tail_lower.find('>') {
+            rest = &rest[after_open + gt_rel + 1..];
+        } else {
+            break;
+        }
+    }
+    result
+}
+
 fn strip_html_tags(html: &str) -> String {
+    // Remove non-content head/style/script blocks first so WizNote CSS never leaks into Markdown.
+    let no_blocks = strip_html_block(
+        &strip_html_block(&strip_html_block(html, "head"), "style"),
+        "script",
+    );
     // Preserve readable block-level line breaks when converting legacy HTML to Markdown copy.
-    let prepared = html
+    let prepared = no_blocks
         .replace("<br>", "\n")
         .replace("<br/>", "\n")
         .replace("<br />", "\n")
@@ -621,6 +658,41 @@ impl NoteCoreFacade {
         Ok(())
     }
 
+    /// Permanently removes a trashed note locally (and queues remote deletion if needed).
+    pub fn purge_note(&self, kb_id: &str, note_id: &str) -> CoreResult<()> {
+        let ts = now_ms();
+        let account_id = self
+            .current_session()
+            .map(|s| s.account_id)
+            .unwrap_or_else(|| "local".to_string());
+        let store = self.store.lock().expect("store lock poisoned");
+        if store.is_kb_read_only(kb_id)? {
+            return Err(CoreError::ReadOnlyKb(kb_id.to_string()));
+        }
+        if let Some(existing) = store.get_note_record(kb_id, note_id)? {
+            if existing.remote_version > 0 && !existing.is_deleted {
+                let payload = serde_json::json!({
+                    "note_id": note_id,
+                    "base_version": existing.remote_version,
+                });
+                let idem_key = format!("note:delete:{kb_id}:{note_id}:{ts}");
+                store.enqueue_pending_op(
+                    &Uuid::now_v7().to_string(),
+                    &idem_key,
+                    &account_id,
+                    kb_id,
+                    "note",
+                    note_id,
+                    "delete",
+                    &payload.to_string(),
+                    ts,
+                )?;
+            }
+        }
+        store.purge_note_local(kb_id, note_id)?;
+        Ok(())
+    }
+
     /// Creates an editable standard Markdown copy of a legacy read-only HTML note
     /// without modifying or overwriting the original note.
     pub fn convert_legacy_note_to_md_copy(
@@ -945,11 +1017,8 @@ impl NoteCoreFacade {
             )
         };
 
-        let ops_flushed = self
-            .flush_pending_ops()
-            .await
-            .map(|r| r.succeeded + r.conflicts)
-            .unwrap_or(0);
+        let flush_report = self.flush_pending_ops().await?;
+        let ops_flushed = flush_report.succeeded + flush_report.conflicts;
 
         Ok(SyncReport {
             kb_id: kb_id.to_string(),

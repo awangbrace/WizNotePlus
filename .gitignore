@@ -13,3 +13,4 @@ version_info.txt
 .build
 _build
 cmake-build-*
+android/app/src/main/jniLibs/**/*.so

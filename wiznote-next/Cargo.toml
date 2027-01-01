@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/note-core",
+    "crates/note-core-jni",
     "apps/desktop/src-tauri",
 ]
 
@@ -9,3 +10,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+[profile.release]
+strip = "symbols"

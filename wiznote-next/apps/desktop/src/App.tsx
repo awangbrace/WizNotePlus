@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
+import { CodeMirrorEditor, type CodeMirrorEditorHandle } from "./components/CodeMirrorEditor";
 import { FolderTree } from "./components/FolderTree";
 import { LoginModal } from "./components/LoginModal";
 import { MarkdownToolbar } from "./components/MarkdownToolbar";
@@ -7,6 +7,7 @@ import { PendingOpsModal } from "./components/PendingOpsModal";
 import { RevisionsModal } from "./components/RevisionsModal";
 import { WelcomeView } from "./components/WelcomeView";
 import { extractToc, extractWizMarkdownIfHtml, renderMarkdown, sanitizeLegacyHtml, toggleTaskCheckboxAtIndex } from "./markdown/renderer";
+import { buildUtf8Zip } from "./utils/zipExport";
 import {
   convertLegacyCopyRemote,
   createFolderRemote,
@@ -31,6 +32,7 @@ import {
   loginAccount,
   logoutAccount,
   markNoteOpenedRemote,
+  purgeNoteRemote,
   restoreNoteRemote,
   retryPendingOp,
   saveNote,
@@ -230,8 +232,14 @@ export function App() {
   const [showQuickOpen, setShowQuickOpen] = useState<boolean>(false);
   const [quickOpenQuery, setQuickOpenQuery] = useState<string>("");
   const [authExpired, setAuthExpired] = useState<boolean>(false);
+  const [showLegacySource, setShowLegacySource] = useState<boolean>(false);
+  const [openTabs, setOpenTabs] = useState<Array<{ kb_id: string; note_id: string; title: string }>>([]);
+  const [sideTab, setSideTab] = useState<"toc" | "backlinks">("toc");
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const editorRef = useRef<CodeMirrorEditorHandle | null>(null);
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  const ignorePreviewScrollRef = useRef<boolean>(false);
   const [resolvedResUrls, setResolvedResUrls] = useState<Record<string, string>>({});
   const fetchingResRef = useRef<Set<string>>(new Set());
   const [breaks, setBreaks] = useState<boolean>(true);
@@ -250,7 +258,9 @@ export function App() {
   const [showVersionModal, setShowVersionModal] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string>("");
   const [ftsHitIds, setFtsHitIds] = useState<Set<string> | null>(null);
-  const saveTimersRef = useRef<Map<string, { timer: number; flush: () => void }>>(new Map());
+  const saveTimersRef = useRef<Map<string, { timer: number; flush: () => Promise<void> }>>(new Map());
+  const notesRef = useRef<NoteItem[]>(notes);
+  notesRef.current = notes;
 
   const isConnected = !session.isOfflineDemo && isTauriEnv();
   const personalKbId = kbs.find((k) => k.kind === "personal")?.kb_id ?? activeKbId;
@@ -329,8 +339,60 @@ export function App() {
     return extractToc(extractWizMarkdownIfHtml(activeNote.body));
   }, [activeNote]);
 
+  const noteStats = useMemo(() => {
+    if (!activeNote) return { chars: 0, words: 0, readMinutes: 0 };
+    const text =
+      activeNote.format === "md"
+        ? extractWizMarkdownIfHtml(activeNote.body)
+        : activeNote.body.replace(/<[^>]+>/g, " ");
+    const chars = text.replace(/\s+/g, "").length;
+    const cjkCount = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latinWords = (text.replace(/[\u4e00-\u9fff]/g, " ").match(/[A-Za-z0-9_]+/g) || []).length;
+    const words = cjkCount + latinWords;
+    const readMinutes = Math.max(1, Math.ceil(words / 300));
+    return { chars, words, readMinutes };
+  }, [activeNote]);
+
+  const backlinks = useMemo(() => {
+    if (!activeNote) return [] as NoteItem[];
+    const titleBase = activeNote.title.trim().toLowerCase().replace(/\.md$/i, "");
+    const idNeedle = activeNote.note_id;
+    return notes.filter((n) => {
+      if (n.is_deleted || n.kb_id !== activeNote.kb_id || n.note_id === activeNote.note_id) {
+        return false;
+      }
+      const body = n.body || "";
+      if (idNeedle && body.includes(idNeedle)) return true;
+      if (!titleBase) return false;
+      const re = /\[\[([^\]\n]+)]]/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(body)) !== null) {
+        const rawRef = m[1].split("|")[0].split("#")[0].trim();
+        const leaf = rawRef.includes("/") ? rawRef.slice(rawRef.lastIndexOf("/") + 1) : rawRef;
+        const ref = leaf.trim().toLowerCase().replace(/\.md$/i, "");
+        if (ref === titleBase) return true;
+      }
+      return false;
+    });
+  }, [activeNote, notes]);
+
   useEffect(() => {
     setTitleDraft(activeNote?.title ?? "");
+    setShowLegacySource(false);
+    if (!activeNote) return;
+    setOpenTabs((prev) => {
+      const idx = prev.findIndex(
+        (t) => t.kb_id === activeNote.kb_id && t.note_id === activeNote.note_id
+      );
+      if (idx >= 0) {
+        if (prev[idx].title === activeNote.title) return prev;
+        const next = prev.slice();
+        next[idx] = { ...next[idx], title: activeNote.title };
+        return next;
+      }
+      const next = [...prev, { kb_id: activeNote.kb_id, note_id: activeNote.note_id, title: activeNote.title }];
+      return next.length > 12 ? next.slice(next.length - 12) : next;
+    });
   }, [activeNote?.kb_id, activeNote?.note_id, activeNote?.title]);
 
   useEffect(() => {
@@ -563,12 +625,24 @@ export function App() {
     return nextNotes;
   };
 
+  const flushAllPendingSaves = async () => {
+    const entries = Array.from(saveTimersRef.current.values());
+    saveTimersRef.current.clear();
+    for (const entry of entries) {
+      window.clearTimeout(entry.timer);
+    }
+    if (entries.length > 0) {
+      await Promise.allSettled(entries.map((entry) => entry.flush()));
+    }
+  };
+
   const handleSyncActiveKb = async (targetKbId?: string) => {
     if (!isConnected) return;
     const kbId = targetKbId ?? activeKbId;
     setIsSyncing(true);
     setSyncMessage("");
     try {
+      await flushAllPendingSaves();
       const report = await syncKb(kbId);
       const nextNotes = await refreshKbFromCore(kbId);
       if (report) {
@@ -600,9 +674,11 @@ export function App() {
     }
   };
 
-  const handleOpenNote = async (kbId: string, noteId: string) => {
-    setActiveKbId(kbId);
-    setFilter({ kind: "folder", path: "" });
+  const handleOpenNote = async (kbId: string, noteId: string, resetFilter = false) => {
+    if (kbId !== activeKbId || resetFilter) {
+      setActiveKbId(kbId);
+      setFilter({ kind: "folder", path: "" });
+    }
     setActiveNoteId(noteId);
     setShowWelcome(false);
     markOpened(kbId, noteId);
@@ -836,7 +912,8 @@ export function App() {
 
     const insertRef = (name: string) => {
       const mdImg = `\n![${name}](index_files/${name})\n`;
-      handleBodyChange(activeNote.body + mdImg);
+      if (editorRef.current) editorRef.current.insertTextAtCursor(mdImg);
+      else handleBodyChange(activeNote.body + mdImg);
     };
 
     const localBlobUrl = URL.createObjectURL(file);
@@ -878,11 +955,17 @@ export function App() {
 
   const handleUploadAttachmentFile = (file: File) => {
     if (!activeNote || isReadOnly) return;
+    if (file.size > 20 * 1024 * 1024) {
+      setSyncMessage("附件超过 20MB 上限，暂不支持直接上传");
+      return;
+    }
     const safeBase = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
     const filename = safeBase || `att_${Date.now()}.bin`;
     const mimeType = file.type || "application/octet-stream";
     const insertLink = (name: string) => {
-      handleBodyChange(`${activeNote.body}\n[${file.name}](index_files/${name})\n`);
+      const mdLink = `\n[${file.name}](index_files/${name})\n`;
+      if (editorRef.current) editorRef.current.insertTextAtCursor(mdLink);
+      else handleBodyChange(activeNote.body + mdLink);
     };
     if (!isConnected) {
       insertLink(filename);
@@ -911,14 +994,40 @@ export function App() {
         a.href = url;
         a.download = decodeURIComponent(name);
         a.click();
-        URL.revokeObjectURL(url);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       })
       .catch((err) => setSyncMessage(`下载附件失败：${String(err)}`));
   };
 
   const handleInsertSnippet = (before: string, after = "", placeholder = "") => {
     if (!activeNote || isReadOnly) return;
-    handleBodyChange(`${activeNote.body}${before}${placeholder}${after}`);
+    if (editorRef.current) {
+      editorRef.current.insertSnippet(before, after, placeholder);
+    } else {
+      handleBodyChange(`${activeNote.body}${before}${placeholder}${after}`);
+    }
+  };
+
+  const handleEditorScrollRatio = (ratio: number) => {
+    const el = previewRef.current;
+    if (!el || viewMode !== "split") return;
+    const max = el.scrollHeight - el.clientHeight;
+    if (max <= 0) return;
+    ignorePreviewScrollRef.current = true;
+    el.scrollTop = ratio * max;
+    window.requestAnimationFrame(() => {
+      ignorePreviewScrollRef.current = false;
+    });
+  };
+
+  const handlePreviewScroll = () => {
+    if (ignorePreviewScrollRef.current || viewMode !== "split") return;
+    const el = previewRef.current;
+    if (!el || !editorRef.current) return;
+    const max = el.scrollHeight - el.clientHeight;
+    if (max > 0) {
+      editorRef.current.scrollToRatio(el.scrollTop / max);
+    }
   };
 
   const handleImportMarkdownFile = (file: File) => {
@@ -971,39 +1080,53 @@ export function App() {
     a.href = url;
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleExportHtml = () => {
     if (!activeNote) return;
-    const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${activeNote.title}</title><style>body{max-width:820px;margin:32px auto;padding:0 20px;font-family:system-ui,-apple-system,sans-serif;line-height:1.7;color:#1f2937;}pre{background:#f3f4f6;padding:12px;border-radius:8px;overflow:auto;}code{font-family:ui-monospace,Consolas,monospace;}table{border-collapse:collapse;width:100%;}th,td{border:1px solid #d1d5db;padding:6px 10px;}img{max-width:100%;}</style></head><body>${renderedPreviewHtml}</body></html>`;
+    const safeTitle = activeNote.title
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+    const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${safeTitle}</title><style>body{max-width:820px;margin:32px auto;padding:0 20px;font-family:system-ui,-apple-system,sans-serif;line-height:1.7;color:#1f2937;}pre{background:#f3f4f6;padding:12px;border-radius:8px;overflow:auto;}code{font-family:ui-monospace,Consolas,monospace;}table{border-collapse:collapse;width:100%;}th,td{border:1px solid #d1d5db;padding:6px 10px;}img{max-width:100%;}</style></head><body>${renderedPreviewHtml}</body></html>`;
     const blob = new Blob([htmlDoc], { type: "text/html;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = `${activeNote.title.replace(/\.md$/i, "")}.html`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handlePurgeTrashedNote = (note: NoteItem) => {
-    if (!window.confirm(`确定彻底清除「${note.title}」吗？此操作将从本地列表移除。`)) return;
+    if (!window.confirm(`确定彻底清除「${note.title}」吗？此操作将从本地数据库永久移除。`)) return;
     setNotes((prev) => prev.filter((n) => !(n.kb_id === note.kb_id && n.note_id === note.note_id)));
+    setOpenTabs((prev) => prev.filter((t) => !(t.kb_id === note.kb_id && t.note_id === note.note_id)));
+    if (activeNote && activeNote.kb_id === note.kb_id && activeNote.note_id === note.note_id) {
+      setActiveNoteId("");
+    }
     if (isConnected) {
-      void deleteNoteRemote(note.kb_id, note.note_id).catch(() => {});
+      void purgeNoteRemote(note.kb_id, note.note_id).catch((err) =>
+        setSyncMessage(`彻底移除失败：${String(err)}`)
+      );
     }
     setSyncMessage(`已彻底移除：${note.title}`);
   };
 
   const handleEmptyTrash = () => {
     if (kbNotesTrash.length === 0) return;
-    if (!window.confirm(`确定清空回收站（共 ${kbNotesTrash.length} 篇）吗？`)) return;
-    const ids = new Set(kbNotesTrash.map((n) => `${n.kb_id}:${n.note_id}`));
+    if (!window.confirm(`确定清空回收站（共 ${kbNotesTrash.length} 篇）吗？此操作将从本地数据库永久移除。`)) return;
+    const targets = kbNotesTrash.slice();
+    const ids = new Set(targets.map((n) => `${n.kb_id}:${n.note_id}`));
     setNotes((prev) => prev.filter((n) => !ids.has(`${n.kb_id}:${n.note_id}`)));
+    setOpenTabs((prev) => prev.filter((t) => !ids.has(`${t.kb_id}:${t.note_id}`)));
+    if (activeNote && ids.has(`${activeNote.kb_id}:${activeNote.note_id}`)) {
+      setActiveNoteId("");
+    }
     if (isConnected) {
-      for (const n of kbNotesTrash) {
-        void deleteNoteRemote(n.kb_id, n.note_id).catch(() => {});
-      }
+      void Promise.allSettled(targets.map((n) => purgeNoteRemote(n.kb_id, n.note_id))).catch(() => {});
     }
     setSyncMessage("回收站已清空");
   };
@@ -1047,6 +1170,94 @@ export function App() {
     } else if (wikiAttr || href.toLowerCase().startsWith("wiz://")) {
       setSyncMessage(`未找到目标笔记：${wikiAttr ? decodeURIComponent(wikiAttr) : href}`);
     }
+  };
+
+  const handleCloseTab = (kbId: string, noteId: string) => {
+    const nextTabs = openTabs.filter((t) => !(t.kb_id === kbId && t.note_id === noteId));
+    setOpenTabs(nextTabs);
+    if (activeNote && activeNote.kb_id === kbId && activeNote.note_id === noteId) {
+      const fallback = nextTabs[nextTabs.length - 1];
+      if (fallback) {
+        void handleOpenNote(fallback.kb_id, fallback.note_id);
+      } else {
+        setActiveNoteId("");
+        setShowWelcome(true);
+      }
+    }
+  };
+
+  const handleExportKbZip = async () => {
+    const activeList = notes.filter((n) => n.kb_id === activeKbId && !n.is_deleted);
+    if (activeList.length === 0) {
+      setSyncMessage("当前知识库没有可导出的笔记");
+      return;
+    }
+    const hydrated = activeList.slice();
+    if (isConnected) {
+      const missingIndices = hydrated
+        .map((n, idx) => (!n.body ? idx : -1))
+        .filter((idx) => idx >= 0);
+      if (missingIndices.length > 0) {
+        setSyncMessage(`正在拉取 ${missingIndices.length} 篇未缓存正文以准备导出…`);
+        const fetchedUpdates = new Map<string, NoteItem>();
+        const batchSize = 5;
+        for (let i = 0; i < missingIndices.length; i += batchSize) {
+          const chunk = missingIndices.slice(i, i + batchSize);
+          await Promise.all(
+            chunk.map(async (idx) => {
+              const item = hydrated[idx];
+              try {
+                const full = await fetchNote(item.kb_id, item.note_id);
+                if (full) {
+                  hydrated[idx] = full;
+                  fetchedUpdates.set(`${full.kb_id}:${full.note_id}`, full);
+                }
+              } catch {
+                // keep existing content if offline/unreachable
+              }
+            })
+          );
+        }
+        if (fetchedUpdates.size > 0) {
+          setNotes((prev) =>
+            prev.map((n) => fetchedUpdates.get(`${n.kb_id}:${n.note_id}`) ?? n)
+          );
+        }
+      }
+    }
+    const usedPaths = new Set<string>();
+    const entries = hydrated.map((n) => {
+      const cleanFolder = (n.folder_path || "/").replace(/^\/+|\/+$/g, "");
+      const safeTitle = (n.title || n.note_id).replace(/[\\/:*?"<>|]/g, "_").trim() || n.note_id;
+      const ext = n.format === "md" ? (safeTitle.toLowerCase().endsWith(".md") ? "" : ".md") : (safeTitle.toLowerCase().endsWith(".html") ? "" : ".html");
+      let path = cleanFolder ? `${cleanFolder}/${safeTitle}${ext}` : `${safeTitle}${ext}`;
+      if (usedPaths.has(path)) {
+        path = cleanFolder
+          ? `${cleanFolder}/${safeTitle}-${n.note_id.slice(0, 6)}${ext}`
+          : `${safeTitle}-${n.note_id.slice(0, 6)}${ext}`;
+      }
+      usedPaths.add(path);
+      const content = n.format === "md" ? extractWizMarkdownIfHtml(n.body) : n.body;
+      return { path, content };
+    });
+    const manifest = {
+      kbId: activeKbId,
+      kbName: activeKb.name,
+      exportedAt: new Date().toISOString(),
+      noteCount: entries.length,
+      files: entries.map((e) => e.path),
+    };
+    entries.push({ path: "_manifest.json", content: JSON.stringify(manifest, null, 2) });
+    const zipBlob = buildUtf8Zip(entries);
+    const url = URL.createObjectURL(zipBlob);
+    const a = document.createElement("a");
+    a.href = url;
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const safeKb = activeKb.name.replace(/[\\/:*?"<>|]/g, "_");
+    a.download = `wiznote-export-${safeKb}-${dateStr}.zip`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setSyncMessage(`已导出全库 ${hydrated.length} 篇笔记`);
   };
 
   const handleCreateFolder = (parentPath: string, name: string) => {
@@ -1146,37 +1357,50 @@ export function App() {
 
   const handleBodyChange = (next: string) => {
     if (!activeNote || isReadOnly) return;
-    const snapshot = {
-      kb_id: activeNote.kb_id,
-      note_id: activeNote.note_id,
+    const targetKbId = activeNote.kb_id;
+    const targetNoteId = activeNote.note_id;
+    const fallbackMeta = {
       folder_path: activeNote.folder_path,
       title: activeNote.title,
       tag_ids: activeNote.tag_ids,
     };
     setNotes((prev) =>
       prev.map((n) =>
-        n.note_id === activeNote.note_id && n.kb_id === activeNote.kb_id
+        n.note_id === targetNoteId && n.kb_id === targetKbId
           ? { ...n, body: next, dirty: true, updated_at: nowStamp() }
           : n
       )
     );
     if (isConnected) {
-      const key = `${snapshot.kb_id}::${snapshot.note_id}`;
+      const key = `${targetKbId}::${targetNoteId}`;
       const existingTimer = saveTimersRef.current.get(key);
       if (existingTimer) {
         window.clearTimeout(existingTimer.timer);
       }
-      const flush = () => {
+      const flush = async () => {
         saveTimersRef.current.delete(key);
-        void saveNote({ ...snapshot, body: next })
-          .then(() => listPendingOps())
-          .then((ops) => {
-            setPendingOpsCount(ops.length);
-            setSyncMessage("已本地落盘，待同步队列已更新");
-          })
-          .catch((err) => setSyncMessage(`本地保存失败：${String(err)}`));
+        const latest = notesRef.current.find(
+          (n) => n.kb_id === targetKbId && n.note_id === targetNoteId
+        );
+        try {
+          await saveNote({
+            kb_id: targetKbId,
+            note_id: targetNoteId,
+            folder_path: latest?.folder_path ?? fallbackMeta.folder_path,
+            title: latest?.title ?? fallbackMeta.title,
+            tag_ids: latest?.tag_ids ?? fallbackMeta.tag_ids,
+            body: latest?.body ?? next,
+          });
+          const ops = await listPendingOps();
+          setPendingOpsCount(ops.length);
+          setSyncMessage("已本地落盘，待同步队列已更新");
+        } catch (err) {
+          setSyncMessage(`本地保存失败：${String(err)}`);
+        }
       };
-      const timer = window.setTimeout(flush, 600);
+      const timer = window.setTimeout(() => {
+        void flush();
+      }, 600);
       saveTimersRef.current.set(key, { timer, flush });
     }
   };
@@ -1265,7 +1489,18 @@ export function App() {
 
         <div className="sidebar-divider" />
 
-        <div className="section-label">知识库</div>
+        <div className="section-header-row">
+          <span className="section-label">知识库</span>
+          <button
+            type="button"
+            className="btn-account"
+            style={{ padding: "1px 6px", fontSize: 11 }}
+            title="导出当前知识库为 Markdown 目录 ZIP"
+            onClick={handleExportKbZip}
+          >
+            全库导出
+          </button>
+        </div>
         {kbs.map((kb) => (
           <button
             key={kb.kb_id}
@@ -1581,6 +1816,39 @@ export function App() {
           />
         ) : (
           <>
+            {openTabs.length > 0 && (
+              <div className="tab-bar" role="tablist" aria-label="已打开笔记标签页">
+                {openTabs.map((t) => {
+                  const isActive = activeNote?.kb_id === t.kb_id && activeNote?.note_id === t.note_id;
+                  return (
+                    <div
+                      key={`${t.kb_id}:${t.note_id}`}
+                      role="tab"
+                      aria-selected={isActive}
+                      className={`doc-tab ${isActive ? "active" : ""}`}
+                      onClick={() => {
+                        setActiveKbId(t.kb_id);
+                        void handleOpenNote(t.kb_id, t.note_id);
+                        setShowWelcome(false);
+                      }}
+                    >
+                      <span className="doc-tab-title" title={t.title}>{t.title}</span>
+                      <button
+                        type="button"
+                        className="doc-tab-close"
+                        title="关闭标签页"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCloseTab(t.kb_id, t.note_id);
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             <header className="toolbar">
               <div className="toolbar-title">
                 {activeNote && !isReadOnly ? (
@@ -1634,13 +1902,28 @@ export function App() {
                   </button>
                 )}
                 {activeNote && activeNote.format === "md" && (
-                  <button
-                    type="button"
-                    className={`btn-account ${showToc ? "active" : ""}`}
-                    onClick={() => setShowToc((v) => !v)}
-                  >
-                    大纲
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className={`btn-account ${showToc && sideTab === "toc" ? "active" : ""}`}
+                      onClick={() => {
+                        if (showToc && sideTab === "toc") setShowToc(false);
+                        else { setSideTab("toc"); setShowToc(true); }
+                      }}
+                    >
+                      大纲
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-account ${showToc && sideTab === "backlinks" ? "active" : ""}`}
+                      onClick={() => {
+                        if (showToc && sideTab === "backlinks") setShowToc(false);
+                        else { setSideTab("backlinks"); setShowToc(true); }
+                      }}
+                    >
+                      双链 ({backlinks.length})
+                    </button>
+                  </>
                 )}
                 {activeNote && isConnected && (
                   <button
@@ -1750,6 +2033,14 @@ export function App() {
               <div className="legacy-banner">
                 <span>历史 HTML 笔记默认只读，避免静默转换丢失原有排版。</span>
                 <button onClick={handleConvertLegacyCopy}>另存为 Markdown 副本</button>
+                  <button
+                    type="button"
+                    className="btn-account"
+                    style={{ marginLeft: 6 }}
+                    onClick={() => setShowLegacySource((v) => !v)}
+                  >
+                    {showLegacySource ? "返回预览" : "查看源码"}
+                  </button>
               </div>
             )}
 
@@ -1838,18 +2129,21 @@ export function App() {
                 ))}
               </div>
             )}
-            <div className={`workspace mode-${viewMode}`} style={{ position: "relative", fontSize: `${previewFontSize}px` }}>
-              {viewMode !== "preview" && activeNote && (
+            <div className={`workspace mode-${activeNote?.format === "html_legacy" && !showLegacySource ? "preview" : viewMode}`} style={{ position: "relative", fontSize: `${previewFontSize}px` }}>
+              {(activeNote?.format === "html_legacy" ? showLegacySource : viewMode !== "preview") && activeNote && (
                 <div className="pane-editor">
                   <CodeMirrorEditor
+                    ref={editorRef}
+                    noteKey={`${activeNote.kb_id}:${activeNote.note_id}`}
                     value={activeNote.body}
                     readOnly={isReadOnly}
                     onChange={handleBodyChange}
                     onUploadImage={handleUploadImageFile}
+                    onScrollRatio={handleEditorScrollRatio}
                   />
                 </div>
               )}
-              {viewMode !== "edit" && activeNote && activeNote.format === "html_legacy" ? (
+              {activeNote && activeNote.format === "html_legacy" && !showLegacySource ? (
                 <iframe
                   className="pane-preview legacy-iframe"
                   title={`旧版 HTML 预览：${activeNote.title}`}
@@ -1860,27 +2154,67 @@ export function App() {
               ) : (
                 viewMode !== "edit" && activeNote && (
                   <div
+                    ref={previewRef}
                     className="pane-preview markdown-body"
                     style={{ fontSize: `${previewFontSize}px` }}
+                    onScroll={handlePreviewScroll}
                     onClick={handlePreviewClick}
                     dangerouslySetInnerHTML={{ __html: renderedPreviewHtml }}
                   />
                 )
               )}
-              {showToc && tocItems.length > 0 && (
-                <aside
-                  className="toc-panel"
-                  style={{
-                    width: 220,
-                    borderLeft: "1px solid #e5e7eb",
-                    background: "#fafafa",
-                    padding: "12px 10px",
-                    overflowY: "auto",
-                    fontSize: 12,
-                    flexShrink: 0,
-                  }}
-                >
-                  <div style={{ fontWeight: 600, marginBottom: 8, color: "#374151" }}>文档大纲</div>
+              {showToc && activeNote && (
+                <aside className="toc-panel">
+                  <div className="side-stats-card">
+                    <span>{noteStats.words} 词/字</span>
+                    <span>·</span>
+                    <span>{noteStats.chars} 字符</span>
+                    <span>·</span>
+                    <span>约 {noteStats.readMinutes} 分钟</span>
+                  </div>
+                  <div className="side-panel-tabs">
+                    <button
+                      type="button"
+                      className={sideTab === "toc" ? "active" : ""}
+                      onClick={() => setSideTab("toc")}
+                    >
+                      大纲 ({tocItems.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={sideTab === "backlinks" ? "active" : ""}
+                      onClick={() => setSideTab("backlinks")}
+                    >
+                      反链 ({backlinks.length})
+                    </button>
+                  </div>
+                  {sideTab === "backlinks" ? (
+                    <div className="backlink-list">
+                      {backlinks.length === 0 ? (
+                        <div className="sidebar-empty-hint">暂无其他笔记引用当前文档</div>
+                      ) : (
+                        backlinks.map((bl) => (
+                          <button
+                            key={`${bl.kb_id}:${bl.note_id}`}
+                            type="button"
+                            className="backlink-item"
+                            onClick={() => {
+                              setActiveKbId(bl.kb_id);
+                              void handleOpenNote(bl.kb_id, bl.note_id);
+                              setShowWelcome(false);
+                            }}
+                          >
+                            <div className="backlink-title">{bl.title}</div>
+                            <div className="backlink-path">{bl.folder_path}</div>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                    {tocItems.length === 0 && (
+                      <div className="sidebar-empty-hint">当前笔记暂无标题大纲</div>
+                    )}
                   {tocItems.map((item) => (
                     <div
                       key={item.id}
@@ -1902,6 +2236,8 @@ export function App() {
                       {item.text}
                     </div>
                   ))}
+                    </>
+                  )}
                 </aside>
               )}
             </div>

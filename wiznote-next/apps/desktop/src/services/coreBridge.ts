@@ -274,6 +274,12 @@ export async function restoreNoteRemote(kbId: string, noteId: string): Promise<v
   await invoke("restore_note", { kbId, noteId });
 }
 
+export async function purgeNoteRemote(kbId: string, noteId: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("purge_note", { kbId, noteId });
+}
+
 export async function convertLegacyCopyRemote(
   sourceKbId: string,
   noteId: string,
