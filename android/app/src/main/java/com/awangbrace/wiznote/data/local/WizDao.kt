@@ -116,6 +116,9 @@ interface WizDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertNotes(notes: List<NoteEntity>)
 
+    @Query("SELECT docGuid FROM notes WHERE (kbGuid = :kbGuid OR (:includeLegacy = 1 AND kbGuid = '')) AND hasPendingUpload = 0")
+    suspend fun getSyncedNoteIdsByKb(kbGuid: String, includeLegacy: Int): List<String>
+
     @Query("DELETE FROM notes WHERE docGuid = :docGuid")
     suspend fun deleteNote(docGuid: String)
 

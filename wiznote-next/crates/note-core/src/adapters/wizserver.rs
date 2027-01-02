@@ -6,7 +6,8 @@ use std::sync::RwLock;
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ChangeBatch, Folder, KbKind, LocalNoteUpload, LoginRequest, NoteFormat, NoteSummary, RemoteKb,
-    RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta, ServerCapabilities, Session, Tag,
+    RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta, ServerCapabilities, Session,
+    ShareLinkInfo, Tag,
     TagUpsert, UpsertResult,
 };
 use crate::sync::SyncAdapter;
@@ -1266,5 +1267,110 @@ impl SyncAdapter for WizServerAdapter {
             tag_ids: Vec::new(),
             updated_at: info.get("modified").and_then(|v| v.as_i64()).unwrap_or(0),
         })
+    }
+
+    async fn create_share_link(
+        &self,
+        session: &Session,
+        kb: &RemoteKb,
+        note_id: &str,
+        password: Option<&str>,
+        expire_days: Option<u32>,
+    ) -> CoreResult<ShareLinkInfo> {
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let server_base = session.server_url.trim_end_matches('/');
+        let fallback_web_url = format!(
+            "{server_base}/wapp/pages/view/share/create?kbGuid={}&docGuid={}&token={}",
+            kb.kb_id, note_id, session.token
+        );
+        let url = format!("{kb_base}/ks/share/create/{}/{}", kb.kb_id, note_id);
+        let mut payload = serde_json::Map::new();
+        payload.insert("kbGuid".to_string(), serde_json::Value::String(kb.kb_id.clone()));
+        payload.insert("docGuid".to_string(), serde_json::Value::String(note_id.to_string()));
+        if let Some(pwd) = password.map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert("password".to_string(), serde_json::Value::String(pwd.to_string()));
+        }
+        if let Some(days) = expire_days.filter(|d| *d > 0) {
+            payload.insert("expireDays".to_string(), serde_json::Value::from(days));
+        }
+
+        let resp: serde_json::Value = self
+            .current_client()
+            .post(&url)
+            .header("X-Wiz-Token", &session.token)
+            .json(&serde_json::Value::Object(payload))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "create_share_link failed")?;
+
+        let result = resp.get("result").unwrap_or(&resp);
+        let share_id = result
+            .get("shareId")
+            .or_else(|| result.get("share_id"))
+            .or_else(|| result.get("id"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let share_url = result
+            .get("shareLink")
+            .or_else(|| result.get("share_url"))
+            .or_else(|| result.get("url"))
+            .or_else(|| result.get("link"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                if s.starts_with('/') {
+                    format!("{server_base}{s}")
+                } else {
+                    s.to_string()
+                }
+            })
+            .or_else(|| {
+                share_id
+                    .as_ref()
+                    .map(|sid| format!("{server_base}/wapp/pages/view/share/s/{sid}"))
+            })
+            .unwrap_or_else(|| fallback_web_url.clone());
+
+        Ok(ShareLinkInfo {
+            kb_id: kb.kb_id.clone(),
+            note_id: note_id.to_string(),
+            share_id,
+            share_url,
+            password: password.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+            expire_days: expire_days.filter(|d| *d > 0),
+            fallback_web_url: Some(fallback_web_url),
+        })
+    }
+
+    async fn revoke_share_link(
+        &self,
+        session: &Session,
+        kb: &RemoteKb,
+        note_id: &str,
+        share_id: Option<&str>,
+    ) -> CoreResult<()> {
+        let kb_base = Self::normalize_base(&kb.server_url);
+        let url = format!("{kb_base}/ks/share/delete/{}/{}", kb.kb_id, note_id);
+        let mut payload = serde_json::Map::new();
+        payload.insert("kbGuid".to_string(), serde_json::Value::String(kb.kb_id.clone()));
+        payload.insert("docGuid".to_string(), serde_json::Value::String(note_id.to_string()));
+        if let Some(sid) = share_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert("shareId".to_string(), serde_json::Value::String(sid.to_string()));
+        }
+        let resp: serde_json::Value = self
+            .current_client()
+            .post(&url)
+            .header("X-Wiz-Token", &session.token)
+            .json(&serde_json::Value::Object(payload))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::ensure_wiz_ok(&resp, "revoke_share_link failed")?;
+        Ok(())
     }
 }

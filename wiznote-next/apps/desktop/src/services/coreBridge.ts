@@ -113,6 +113,16 @@ export interface RemoteNoteBody {
   updated_at: number;
 }
 
+export interface ShareLinkInfo {
+  kb_id: string;
+  note_id: string;
+  share_id?: string | null;
+  share_url: string;
+  password?: string | null;
+  expire_days?: number | null;
+  fallback_web_url?: string | null;
+}
+
 export interface RemoteResource {
   kb_id: string;
   note_id: string;
@@ -433,4 +443,34 @@ export async function checkNoteWritable(
     }
   }
   return format === "md";
+}
+
+export async function createShareLink(
+  kbId: string,
+  noteId: string,
+  password?: string | null,
+  expireDays?: number | null
+): Promise<ShareLinkInfo | null> {
+  if (!isTauriEnv()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ShareLinkInfo>("create_share_link", {
+    kbId,
+    noteId,
+    password: password?.trim() ? password.trim() : null,
+    expireDays: expireDays && expireDays > 0 ? Math.floor(expireDays) : null,
+  });
+}
+
+export async function revokeShareLink(
+  kbId: string,
+  noteId: string,
+  shareId?: string | null
+): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("revoke_share_link", {
+    kbId,
+    noteId,
+    shareId: shareId?.trim() ? shareId.trim() : null,
+  });
 }

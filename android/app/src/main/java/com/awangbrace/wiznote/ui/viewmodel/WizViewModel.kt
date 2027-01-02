@@ -21,6 +21,7 @@ import com.awangbrace.wiznote.data.local.SavedAccount
 import com.awangbrace.wiznote.data.local.SessionStore
 import com.awangbrace.wiznote.data.repository.SharedImagePayload
 import com.awangbrace.wiznote.data.repository.WizAccountTransferManager
+import com.awangbrace.wiznote.data.nativecore.NativeShareLinkInfo
 import com.awangbrace.wiznote.data.repository.WizRepository
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -93,7 +94,10 @@ data class WizUiState(
     val shortcutOpenSearch: Boolean = false,
     val activeKbGuid: String = "",
     val activeGroupName: String? = null,
-    val activeGroupReadOnly: Boolean = false
+    val activeGroupReadOnly: Boolean = false,
+    val activeShareLink: NativeShareLinkInfo? = null,
+    val isShareLoading: Boolean = false,
+    val shareError: String? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1060,6 +1064,72 @@ class WizViewModel(
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(isLoading = false, errorMessage = "跨账号目录传输失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun clearActiveShareLinkState() {
+        _uiState.update { it.copy(activeShareLink = null, isShareLoading = false, shareError = null) }
+    }
+
+    fun createActiveNoteShareLink(password: String?, expireDays: Int?) {
+        val note = _uiState.value.activeNote ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isShareLoading = true, shareError = null) }
+            runCatching {
+                repository.createShareLink(
+                    docGuid = note.docGuid,
+                    targetKbGuid = note.kbGuid.ifBlank { _uiState.value.activeKbGuid },
+                    password = password,
+                    expireDays = expireDays
+                )
+            }.onSuccess { info ->
+                _uiState.update {
+                    it.copy(
+                        isShareLoading = false,
+                        activeShareLink = info,
+                        shareError = null,
+                        statusMessage = "已生成共享外链"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isShareLoading = false,
+                        shareError = "生成共享外链失败：${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun revokeActiveNoteShareLink() {
+        val note = _uiState.value.activeNote ?: return
+        val shareId = _uiState.value.activeShareLink?.shareId
+        viewModelScope.launch {
+            _uiState.update { it.copy(isShareLoading = true, shareError = null) }
+            runCatching {
+                repository.revokeShareLink(
+                    docGuid = note.docGuid,
+                    targetKbGuid = note.kbGuid.ifBlank { _uiState.value.activeKbGuid },
+                    shareId = shareId
+                )
+            }.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isShareLoading = false,
+                        activeShareLink = null,
+                        shareError = null,
+                        statusMessage = "已撤销共享外链"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isShareLoading = false,
+                        shareError = "撤销共享外链失败：${err.message}"
+                    )
                 }
             }
         }

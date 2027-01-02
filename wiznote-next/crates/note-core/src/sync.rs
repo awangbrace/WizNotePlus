@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use crate::error::CoreResult;
 use crate::models::{
     ChangeBatch, LocalNoteUpload, LoginRequest, RemoteKb, RemoteNoteBody, RemoteResource,
-    ResourceUpload, RevisionMeta, ServerCapabilities, Session, TagUpsert, UpsertResult, Tag,
+    ResourceUpload, RevisionMeta, ServerCapabilities, Session, ShareLinkInfo, TagUpsert, UpsertResult, Tag,
 };
 
 /// Unified backend protocol trait implemented by:
@@ -97,4 +97,29 @@ pub trait SyncAdapter: Send + Sync {
         note_id: &str,
         rev_id: &str,
     ) -> CoreResult<RemoteNoteBody>;
+
+    async fn create_share_link(
+        &self,
+        _session: &Session,
+        _kb: &RemoteKb,
+        _note_id: &str,
+        _password: Option<&str>,
+        _expire_days: Option<u32>,
+    ) -> CoreResult<ShareLinkInfo> {
+        Err(crate::error::CoreError::Unimplemented(
+            "create_share_link is not supported by this adapter",
+        ))
+    }
+
+    async fn revoke_share_link(
+        &self,
+        _session: &Session,
+        _kb: &RemoteKb,
+        _note_id: &str,
+        _share_id: Option<&str>,
+    ) -> CoreResult<()> {
+        Err(crate::error::CoreError::Unimplemented(
+            "revoke_share_link is not supported by this adapter",
+        ))
+    }
 }

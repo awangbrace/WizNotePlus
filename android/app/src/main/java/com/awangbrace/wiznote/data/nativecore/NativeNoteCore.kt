@@ -197,6 +197,12 @@ object NativeNoteCore {
         object : TypeToken<List<NativeKb>>() {}.type
     )
 
+    suspend fun refreshKbs(): List<NativeKb> = call(
+        "refresh_kbs",
+        null,
+        object : TypeToken<List<NativeKb>>() {}.type
+    )
+
     suspend fun listFolders(kbId: String): List<NativeFolder> = call(
         "list_folders",
         mapOf("kb_id" to kbId),
@@ -359,6 +365,35 @@ object NativeNoteCore {
             "bytes_base64" to Base64.encodeToString(bytes, Base64.NO_WRAP)
         ),
         NativeRemoteResource::class.java
+    )
+
+    suspend fun createShareLink(
+        kbId: String,
+        noteId: String,
+        password: String? = null,
+        expireDays: Int? = null
+    ): NativeShareLinkInfo = call(
+        "create_share_link",
+        mapOf(
+            "kb_id" to kbId,
+            "note_id" to noteId,
+            "password" to password?.trim()?.takeIf { it.isNotEmpty() },
+            "expire_days" to expireDays?.takeIf { it > 0 }
+        ),
+        NativeShareLinkInfo::class.java
+    )
+
+    suspend fun revokeShareLink(
+        kbId: String,
+        noteId: String,
+        shareId: String? = null
+    ) = callVoid(
+        "revoke_share_link",
+        mapOf(
+            "kb_id" to kbId,
+            "note_id" to noteId,
+            "share_id" to shareId?.trim()?.takeIf { it.isNotEmpty() }
+        )
     )
 
     suspend fun downloadResource(kbId: String, noteId: String, name: String): ByteArray {

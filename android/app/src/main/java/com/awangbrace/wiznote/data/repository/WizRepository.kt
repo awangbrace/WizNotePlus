@@ -22,6 +22,8 @@ import com.awangbrace.wiznote.data.local.TagEntity
 import com.awangbrace.wiznote.data.local.NoteEntity
 import com.awangbrace.wiznote.data.local.SessionStore
 import com.awangbrace.wiznote.data.local.WizDao
+import com.awangbrace.wiznote.data.nativecore.NativeCoreRepositoryAdapter
+import com.awangbrace.wiznote.data.nativecore.NativeShareLinkInfo
 import com.awangbrace.wiznote.domain.ClippedArticle
 import com.awangbrace.wiznote.domain.WebArticleClipper
 import com.awangbrace.wiznote.domain.WizHtmlMarkdownConverter
@@ -58,6 +60,7 @@ class WizRepository(
     private val dao: WizDao
 ) {
     private val groupKbServerCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val nativeAdapter = NativeCoreRepositoryAdapter(sessionStore, dao)
 
     private fun effectiveKbGuid(kbGuid: String?): String =
         kbGuid?.takeIf { it.isNotBlank() } ?: sessionStore.kbGuid
@@ -115,6 +118,16 @@ class WizRepository(
     }
 
     suspend fun syncGroups(): List<GroupEntity> = withContext(Dispatchers.IO) {
+        if (nativeAdapter.isAvailable) {
+            val nativeGroups = runCatching { nativeAdapter.syncGroups() }.getOrNull()
+            if (nativeGroups != null) {
+                groupKbServerCache.clear()
+                nativeGroups.forEach { g ->
+                    if (g.kbServer.isNotBlank()) groupKbServerCache[g.kbGuid] = g.kbServer
+                }
+                return@withContext nativeGroups
+            }
+        }
         val url = "${sessionStore.serverUrl}/as/user/groups?kbType=group"
         val dtos = runCatching {
             withAutoReauth { httpFactory.getApiService().getGroups(url) }
@@ -164,6 +177,17 @@ class WizRepository(
         forcePrivateServerUrl: Boolean,
         customCaPem: String?
     ): LoginResult = withContext(Dispatchers.IO) {
+        if (nativeAdapter.isAvailable) {
+            httpFactory.invalidate()
+            return@withContext nativeAdapter.login(
+                serverUrl = serverUrl,
+                userId = userId,
+                password = password,
+                trustSelfSigned = trustSelfSigned,
+                forcePrivateServerUrl = forcePrivateServerUrl,
+                customCaPem = customCaPem
+            )
+        }
         sessionStore.serverUrl = serverUrl
         sessionStore.trustSelfSigned = trustSelfSigned
         sessionStore.forcePrivateServerUrl = forcePrivateServerUrl
@@ -244,6 +268,9 @@ class WizRepository(
      * Returns the count of successfully synced pending notes.
      */
     suspend fun flushPendingUploads(): Int = withContext(Dispatchers.IO) {
+        if (nativeAdapter.isAvailable) {
+            return@withContext nativeAdapter.flushPendingUploads(effectiveKbGuid(null))
+        }
         val pending = dao.getPendingNotes()
         if (pending.isEmpty()) return@withContext 0
 
@@ -333,6 +360,9 @@ class WizRepository(
         targetKbGuid: String? = null
     ): Int =
         withContext(Dispatchers.IO) {
+            if (nativeAdapter.isAvailable) {
+                return@withContext nativeAdapter.syncFoldersAndNotes(effectiveKbGuid(targetKbGuid))
+            }
             val flushed = runCatching { flushPendingUploads() }.getOrDefault(0)
 
             val kbGuid = effectiveKbGuid(targetKbGuid)
@@ -451,6 +481,10 @@ class WizRepository(
 
     suspend fun createFolder(parent: String, child: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
         val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.createFolder(parent, child, kbGuid)
+            return@withContext
+        }
         val kbBase = resolveKbBase(kbGuid)
         val normalizedParent = if (parent.endsWith("/")) parent else "$parent/"
         withAutoReauthNullable {
@@ -464,6 +498,10 @@ class WizRepository(
 
     suspend fun renameFolder(oldCategory: String, newName: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
         val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.renameFolder(oldCategory, newName, kbGuid)
+            return@withContext
+        }
         val kbBase = resolveKbBase(kbGuid)
         val trimmedOld = oldCategory.trim('/')
         val parentPath = trimmedOld.substringBeforeLast('/', "")
@@ -488,6 +526,13 @@ class WizRepository(
     ): NoteEntity =
         withContext(Dispatchers.IO) {
             val cached = dao.getNoteById(docGuid)
+            if (nativeAdapter.isAvailable) {
+                val kbGuid = effectiveKbGuid(targetKbGuid ?: cached?.kbGuid)
+                if (cached?.hasPendingUpload == true || (!forceRefresh && cached?.htmlContent != null)) {
+                    return@withContext cached
+                }
+                return@withContext nativeAdapter.loadNoteDetail(docGuid, kbGuid)
+            }
             if (cached?.hasPendingUpload == true || (!forceRefresh && cached?.htmlContent != null)) {
                 return@withContext cached
             }
@@ -552,6 +597,9 @@ class WizRepository(
         targetKbGuid: String? = null
     ): SaveOutcome = withContext(Dispatchers.IO) {
         val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (nativeAdapter.isAvailable && asMarkdown) {
+            return@withContext nativeAdapter.createMarkdownNote(title, category, bodyText, kbGuid)
+        }
         val kbBase = resolveKbBase(kbGuid)
         val normalizedCategory = WizAccountTransferManager.normalizeCategory(category)
         val finalTitle = if (asMarkdown && !WizHtmlMarkdownConverter.isMarkdownTitle(title)) {
@@ -639,6 +687,9 @@ class WizRepository(
         val normalizedCategory = WizAccountTransferManager.normalizeCategory(category)
         val existing = dao.getNoteById(docGuid)
         val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        if (nativeAdapter.isAvailable && isMarkdown) {
+            return@withContext nativeAdapter.saveMarkdownNote(docGuid, title, normalizedCategory, content, kbGuid)
+        }
         val kbBase = resolveKbBase(kbGuid)
         val html = if (isMarkdown) {
             WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(title, content)
@@ -896,6 +947,10 @@ class WizRepository(
 
     suspend fun deleteNote(docGuid: String) = withContext(Dispatchers.IO) {
         val existing = dao.getNoteById(docGuid)
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.deleteNote(docGuid, effectiveKbGuid(existing?.kbGuid))
+            return@withContext
+        }
         if (existing?.isLocalOnly != true) {
             val kbGuid = effectiveKbGuid(existing?.kbGuid)
             val kbBase = resolveKbBase(kbGuid)
@@ -915,6 +970,9 @@ class WizRepository(
     ): ResourceUploadResult = withContext(Dispatchers.IO) {
         val existing = dao.getNoteById(docGuid)
         val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        if (nativeAdapter.isAvailable) {
+            return@withContext nativeAdapter.uploadImageResource(docGuid, fileName, mimeType, bytes, kbGuid)
+        }
         val kbBase = resolveKbBase(kbGuid)
         val kbPart = kbGuid.toRequestBody("text/plain".toMediaTypeOrNull())
         val docPart = docGuid.toRequestBody("text/plain".toMediaTypeOrNull())
@@ -934,6 +992,12 @@ class WizRepository(
     suspend fun searchNotes(query: String, targetKbGuid: String? = null): List<NoteEntity> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
         val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (nativeAdapter.isAvailable) {
+            val nativeHits = runCatching { nativeAdapter.searchNotes(query, kbGuid) }.getOrNull()
+            if (!nativeHits.isNullOrEmpty()) {
+                return@withContext nativeHits
+            }
+        }
         val kbBase = resolveKbBase(kbGuid)
 
         val remote = runCatching {
@@ -1010,6 +1074,9 @@ class WizRepository(
     suspend fun getHistoryVersions(docGuid: String, targetKbGuid: String? = null): List<HistoryVersionDto> = withContext(Dispatchers.IO) {
         val existing = dao.getNoteById(docGuid)
         val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        if (nativeAdapter.isAvailable) {
+            return@withContext runCatching { nativeAdapter.getHistoryVersions(docGuid, kbGuid) }.getOrDefault(emptyList())
+        }
         val kbBase = resolveKbBase(kbGuid)
         runCatching {
             withAutoReauth {
@@ -1020,6 +1087,45 @@ class WizRepository(
                 )
             }
         }.getOrDefault(emptyList())
+    }
+
+    suspend fun createShareLink(
+        docGuid: String,
+        targetKbGuid: String? = null,
+        password: String? = null,
+        expireDays: Int? = null
+    ): NativeShareLinkInfo = withContext(Dispatchers.IO) {
+        val existing = dao.getNoteById(docGuid)
+        val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        if (nativeAdapter.isAvailable) {
+            return@withContext nativeAdapter.createShareLink(docGuid, kbGuid, password, expireDays)
+        }
+        val base = sessionStore.serverUrl.trim().trimEnd('/')
+        val token = sessionStore.token.orEmpty()
+        val webUrl = "$base/wapp/pages/view/share/create?kbGuid=$kbGuid&docGuid=$docGuid&token=$token"
+        NativeShareLinkInfo(
+            kbId = kbGuid,
+            noteId = docGuid,
+            shareId = null,
+            shareUrl = webUrl,
+            password = password?.trim()?.takeIf { it.isNotEmpty() },
+            expireDays = expireDays?.takeIf { it > 0 },
+            fallbackWebUrl = webUrl
+        )
+    }
+
+    suspend fun revokeShareLink(
+        docGuid: String,
+        targetKbGuid: String? = null,
+        shareId: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val existing = dao.getNoteById(docGuid)
+        val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.revokeShareLink(docGuid, kbGuid, shareId)
+        } else {
+            throw IllegalStateException("共享外链撤销需要共享内核（libnote_core_jni）")
+        }
     }
 
     suspend fun fetchImageBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {
@@ -1033,6 +1139,9 @@ class WizRepository(
 
     suspend fun clearLocalCache() = withContext(Dispatchers.IO) {
         groupKbServerCache.clear()
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.logout()
+        }
         dao.clearNotes()
         dao.clearFolders()
         dao.clearTags()

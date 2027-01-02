@@ -234,6 +234,21 @@ struct OpIdParams {
     op_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateShareLinkParams {
+    kb_id: String,
+    note_id: String,
+    password: Option<String>,
+    expire_days: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeShareLinkParams {
+    kb_id: String,
+    note_id: String,
+    share_id: Option<String>,
+}
+
 /// Pure-Rust JSON RPC dispatcher shared between Android JNI and host unit tests.
 pub async fn dispatch_async(
     inst: &CoreInstance,
@@ -284,6 +299,10 @@ pub async fn dispatch_async(
         }
         "list_kbs" => {
             let kbs = inst.facade.list_kbs().map_err(|e| e.to_string())?;
+            to_val(serde_json::to_value(kbs))
+        }
+        "refresh_kbs" => {
+            let kbs = inst.facade.refresh_kbs().await.map_err(|e| e.to_string())?;
             to_val(serde_json::to_value(kbs))
         }
         "list_folders" => {
@@ -486,6 +505,23 @@ pub async fn dispatch_async(
                 .await
                 .map_err(|e| e.to_string())?;
             to_val(serde_json::to_value(report))
+        }
+        "create_share_link" => {
+            let p: CreateShareLinkParams = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let info = inst
+                .facade
+                .create_share_link(&p.kb_id, &p.note_id, p.password.as_deref(), p.expire_days)
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(serde_json::to_value(info))
+        }
+        "revoke_share_link" => {
+            let p: RevokeShareLinkParams = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            inst.facade
+                .revoke_share_link(&p.kb_id, &p.note_id, p.share_id.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
         }
         other => Err(format!("unknown native core method: {other}")),
     }

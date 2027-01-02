@@ -5,7 +5,7 @@ use note_core::db::LocalStore;
 use note_core::facade::NoteCoreFacade;
 use note_core::models::{
     FlushReport, Folder, LoginRequest, NoteFormat, NoteRecord, PendingOpRecord, RemoteKb,
-    RemoteNoteBody, RemoteResource, RevisionMeta, SaveNoteInput, SearchHit, ServerCapabilities,
+    RemoteNoteBody, RemoteResource, RevisionMeta, SaveNoteInput, SearchHit, ServerCapabilities, ShareLinkInfo,
     SyncReport, Tag, TagUpsert,
 };
 use serde::{Deserialize, Serialize};
@@ -413,6 +413,35 @@ fn check_note_writable(
 #[tauri::command]
 async fn sync_kb(state: State<'_, AppState>, kb_id: String) -> Result<SyncReport, String> {
     state.core.sync_kb(&kb_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_share_link(
+    state: State<'_, AppState>,
+    kb_id: String,
+    note_id: String,
+    password: Option<String>,
+    expire_days: Option<u32>,
+) -> Result<ShareLinkInfo, String> {
+    state
+        .core
+        .create_share_link(&kb_id, &note_id, password.as_deref(), expire_days)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn revoke_share_link(
+    state: State<'_, AppState>,
+    kb_id: String,
+    note_id: String,
+    share_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .core
+        .revoke_share_link(&kb_id, &note_id, share_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn main() {

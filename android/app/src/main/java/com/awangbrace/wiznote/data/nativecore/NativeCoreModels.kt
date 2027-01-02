@@ -138,4 +138,14 @@ data class NativeRemoteNoteBody(
     @SerializedName("updated_at") val updatedAt: Long = 0L
 )
 
+data class NativeShareLinkInfo(
+    @SerializedName("kb_id") val kbId: String = "",
+    @SerializedName("note_id") val noteId: String = "",
+    @SerializedName("share_id") val shareId: String? = null,
+    @SerializedName("share_url") val shareUrl: String = "",
+    @SerializedName("password") val password: String? = null,
+    @SerializedName("expire_days") val expireDays: Int? = null,
+    @SerializedName("fallback_web_url") val fallbackWebUrl: String? = null
+)
+
 class NativeCoreException(message: String) : RuntimeException(message)

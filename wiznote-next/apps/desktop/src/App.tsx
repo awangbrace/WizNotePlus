@@ -11,6 +11,7 @@ import { buildUtf8Zip } from "./utils/zipExport";
 import {
   convertLegacyCopyRemote,
   createFolderRemote,
+  createShareLink,
   deleteFolderRemote,
   deleteNoteRemote,
   deleteTagRemote,
@@ -34,6 +35,7 @@ import {
   markNoteOpenedRemote,
   purgeNoteRemote,
   restoreNoteRemote,
+  revokeShareLink,
   retryPendingOp,
   saveNote,
   searchNotes,
@@ -48,6 +50,7 @@ import {
   type PendingOpRecord,
   type RevisionMeta,
   type SessionInfo,
+  type ShareLinkInfo,
   type TagItem,
 } from "./services/coreBridge";
 
@@ -254,6 +257,12 @@ export function App() {
   const [revisionsLoading, setRevisionsLoading] = useState(false);
   const [selectedRevId, setSelectedRevId] = useState<string | null>(null);
   const [revPreviewBody, setRevPreviewBody] = useState("");
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [sharePassword, setSharePassword] = useState("");
+  const [shareExpireDays, setShareExpireDays] = useState("");
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareResult, setShareResult] = useState<ShareLinkInfo | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<AppVersionInfo | null>(null);
   const [showVersionModal, setShowVersionModal] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string>("");
@@ -1943,6 +1952,21 @@ export function App() {
                     历史
                   </button>
                 )}
+                {activeNote && isConnected && !activeNote.is_deleted && (
+                  <button
+                    type="button"
+                    className="btn-account"
+                    onClick={() => {
+                      setShareResult(null);
+                      setShareError(null);
+                      setSharePassword("");
+                      setShareExpireDays("");
+                      setShowShareModal(true);
+                    }}
+                  >
+                    共享外链
+                  </button>
+                )}
                 <label className="breaks-toggle" title="关闭为严格 CommonMark；开启为单换行直接 <br>">
                   <input
                     type="checkbox"
@@ -2361,6 +2385,126 @@ export function App() {
           }}
           onClose={() => setShowPendingOps(false)}
         />
+      )}
+      {showShareModal && activeNote && (
+        <div className="modal-backdrop" onClick={() => setShowShareModal(false)}>
+          <div className="modal-card" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>共享外链 · {activeNote.title}</h3>
+            <p style={{ fontSize: 12, opacity: 0.75, marginTop: 4 }}>
+              通过当前 WizServer 为该笔记生成公开或加密外链（PC 与 Android 共享同一内核协议）。
+            </p>
+            <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+              <input
+                type="text"
+                placeholder="访问密码（可选，留空无密码）"
+                value={sharePassword}
+                onChange={(e) => setSharePassword(e.target.value)}
+                style={{ flex: 1, padding: "6px 8px" }}
+              />
+              <input
+                type="number"
+                min={0}
+                placeholder="有效天数（空=永久）"
+                value={shareExpireDays}
+                onChange={(e) => setShareExpireDays(e.target.value)}
+                style={{ width: 140, padding: "6px 8px" }}
+              />
+            </div>
+            {shareError && (
+              <div style={{ color: "#e05252", fontSize: 12, marginTop: 8 }}>{shareError}</div>
+            )}
+            {shareResult && (
+              <div style={{ marginTop: 12, padding: 10, borderRadius: 6, background: "rgba(128,128,128,0.12)" }}>
+                <div style={{ fontSize: 12, opacity: 0.75, marginBottom: 4 }}>外链地址：</div>
+                <div style={{ wordBreak: "break-all", fontSize: 13, fontFamily: "monospace" }}>
+                  {shareResult.share_url}
+                </div>
+                {shareResult.password && (
+                  <div style={{ fontSize: 12, marginTop: 4 }}>提取密码：{shareResult.password}</div>
+                )}
+                <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => {
+                      const text = shareResult.password
+                        ? `${shareResult.share_url} (密码: ${shareResult.password})`
+                        : shareResult.share_url;
+                      void navigator.clipboard?.writeText(text);
+                      setSyncMessage("已复制共享外链到剪贴板");
+                    }}
+                  >
+                    复制链接
+                  </button>
+                  {shareResult.fallback_web_url && (
+                    <a
+                      href={shareResult.fallback_web_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn-account"
+                      style={{ textDecoration: "none", display: "inline-flex", alignItems: "center" }}
+                    >
+                      打开 Web 分享页
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-toolbar-danger"
+                    disabled={shareLoading}
+                    onClick={() => {
+                      setShareLoading(true);
+                      setShareError(null);
+                      void revokeShareLink(activeNote.kb_id, activeNote.note_id, shareResult.share_id)
+                        .then(() => {
+                          setShareResult(null);
+                          setSyncMessage("已撤销该笔记的共享外链");
+                        })
+                        .catch((err) => setShareError(`撤销失败：${String(err)}`))
+                        .finally(() => setShareLoading(false));
+                    }}
+                  >
+                    撤销共享
+                  </button>
+                </div>
+              </div>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+              <button
+                type="button"
+                className="btn-account"
+                onClick={() => setShowShareModal(false)}
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={shareLoading}
+                onClick={() => {
+                  setShareLoading(true);
+                  setShareError(null);
+                  const days = shareExpireDays.trim() ? Number(shareExpireDays.trim()) : null;
+                  void createShareLink(
+                    activeNote.kb_id,
+                    activeNote.note_id,
+                    sharePassword.trim() || null,
+                    days && Number.isFinite(days) && days > 0 ? days : null
+                  )
+                    .then((res) => {
+                      if (res) {
+                        setShareResult(res);
+                        setSyncMessage("已生成共享外链");
+                      }
+                    })
+                    .catch((err) => setShareError(`生成失败：${String(err)}`))
+                    .finally(() => setShareLoading(false));
+                }}
+              >
+                {shareLoading ? "处理中…" : shareResult ? "重新生成" : "生成外链"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {showRevisions && activeNote && (
         <RevisionsModal

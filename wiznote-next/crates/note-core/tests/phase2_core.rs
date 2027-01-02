@@ -4,6 +4,7 @@ use note_core::db::{escape_fts5_query, LocalStore};
 use note_core::error::{CoreError, CoreResult};
 use note_core::facade::NoteCoreFacade;
 use note_core::models::{
+    ShareLinkInfo,
     ChangeBatch, Folder, KbKind, LocalNoteUpload, LoginRequest, NoteFormat, NoteRecord,
     NoteSummary, RemoteKb, RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta,
     SaveNoteInput, ServerCapabilities, Session, Tag, TagUpsert, UpsertResult,
@@ -158,6 +159,37 @@ impl SyncAdapter for MockAdapter {
     async fn fetch_revision(&self, _s: &Session, _kb: &RemoteKb, _id: &str, _r: &str) -> CoreResult<RemoteNoteBody> {
         Err(CoreError::Unimplemented("mock"))
     }
+    async fn create_share_link(
+        &self,
+        session: &Session,
+        kb: &RemoteKb,
+        note_id: &str,
+        password: Option<&str>,
+        expire_days: Option<u32>,
+    ) -> CoreResult<ShareLinkInfo> {
+        let base = session.server_url.trim_end_matches('/');
+        let sid = format!("sh-{note_id}");
+        Ok(ShareLinkInfo {
+            kb_id: kb.kb_id.clone(),
+            note_id: note_id.to_string(),
+            share_id: Some(sid.clone()),
+            share_url: format!("{base}/wapp/pages/view/share/s/{sid}"),
+            password: password.map(String::from),
+            expire_days,
+            fallback_web_url: Some(format!("{base}/wapp/pages/view/share/create?kbGuid={}&docGuid={note_id}", kb.kb_id)),
+        })
+    }
+
+    async fn revoke_share_link(
+        &self,
+        _session: &Session,
+        _kb: &RemoteKb,
+        _note_id: &str,
+        _share_id: Option<&str>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
 }
 
 #[test]
@@ -703,4 +735,52 @@ fn purge_note_removes_local_record_and_fts() {
         .search_notes(Some("kb-personal"), "unique_purge_token_xyz", 10)
         .unwrap();
     assert!(hits.is_empty());
+}
+
+
+#[test]
+fn restore_session_seeds_personal_kb_for_upgrade_users() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let adapter = Arc::new(MockAdapter::default());
+    let facade = NoteCoreFacade::new(store, adapter);
+    facade.restore_session(Session {
+        account_id: "https://example.invalid:alice".to_string(),
+        user_id: "alice".to_string(),
+        server_url: "https://example.invalid".to_string(),
+        personal_kb_id: "kb-personal-upgrade".to_string(),
+        personal_kb_server: "https://example.invalid".to_string(),
+        token: "tok-123".to_string(),
+    });
+    let kbs = facade.list_kbs().unwrap();
+    assert_eq!(kbs.len(), 1);
+    assert_eq!(kbs[0].kb_id, "kb-personal-upgrade");
+}
+
+#[tokio::test]
+async fn share_link_create_and_revoke_roundtrip() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let adapter = Arc::new(MockAdapter::default());
+    let facade = NoteCoreFacade::new(store, adapter);
+    facade.restore_session(Session {
+        account_id: "https://example.invalid:alice".to_string(),
+        user_id: "alice".to_string(),
+        server_url: "https://example.invalid".to_string(),
+        personal_kb_id: "kb-personal".to_string(),
+        personal_kb_server: "https://example.invalid".to_string(),
+        token: "tok-share".to_string(),
+    });
+    let info = facade
+        .create_share_link("kb-personal", "doc-42", Some("1234"), Some(7))
+        .await
+        .unwrap();
+    assert_eq!(info.kb_id, "kb-personal");
+    assert_eq!(info.note_id, "doc-42");
+    assert_eq!(info.share_id.as_deref(), Some("sh-doc-42"));
+    assert_eq!(info.share_url, "https://example.invalid/wapp/pages/view/share/s/sh-doc-42");
+    assert_eq!(info.password.as_deref(), Some("1234"));
+    assert_eq!(info.expire_days, Some(7));
+    facade
+        .revoke_share_link("kb-personal", "doc-42", info.share_id.as_deref())
+        .await
+        .unwrap();
 }

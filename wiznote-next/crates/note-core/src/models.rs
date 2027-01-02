@@ -252,3 +252,13 @@ pub struct FlushReport {
     pub skipped: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareLinkInfo {
+    pub kb_id: String,
+    pub note_id: String,
+    pub share_id: Option<String>,
+    pub share_url: String,
+    pub password: Option<String>,
+    pub expire_days: Option<u32>,
+    pub fallback_web_url: Option<String>,
+}

@@ -8,7 +8,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{
     FlushReport, Folder, LocalNoteUpload, LoginRequest, NoteFormat, NoteRecord, PendingOpRecord,
     RemoteKb, RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta, SaveNoteInput,
-    SearchHit, ServerCapabilities, Session, SyncReport, Tag, TagUpsert, UpsertResult,
+    SearchHit, ServerCapabilities, Session, ShareLinkInfo, SyncReport, Tag, TagUpsert, UpsertResult,
 };
 use crate::sync::SyncAdapter;
 
@@ -150,6 +150,23 @@ impl NoteCoreFacade {
     }
 
     pub fn restore_session(&self, session: Session) {
+        if !session.personal_kb_id.is_empty() {
+            if let Ok(store) = self.store.lock() {
+                if store.get_kb(&session.personal_kb_id).ok().flatten().is_none() {
+                    let _ = store.upsert_kb(
+                        &session.account_id,
+                        &RemoteKb {
+                            kb_id: session.personal_kb_id.clone(),
+                            kind: crate::models::KbKind::Personal,
+                            name: "个人笔记".to_string(),
+                            server_url: session.personal_kb_server.clone(),
+                            role_level: 0,
+                            is_read_only: false,
+                        },
+                    );
+                }
+            }
+        }
         *self.session.write().unwrap_or_else(|e| e.into_inner()) = Some(session);
     }
 
@@ -169,6 +186,20 @@ impl NoteCoreFacade {
         let account_id = self.current_session().map(|s| s.account_id);
         let store = self.store.lock().expect("store lock poisoned");
         store.list_kbs(account_id.as_deref())
+    }
+
+    pub async fn refresh_kbs(&self) -> CoreResult<Vec<RemoteKb>> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kbs = self.adapter.list_kbs(&session).await?;
+        {
+            let store = self.store.lock().expect("store lock poisoned");
+            for kb in &kbs {
+                store.upsert_kb(&session.account_id, kb)?;
+            }
+        }
+        Ok(kbs)
     }
 
     pub fn list_folders(&self, kb_id: &str) -> CoreResult<Vec<Folder>> {
@@ -385,6 +416,47 @@ impl NoteCoreFacade {
                 .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
         };
         self.adapter.list_revisions(&session, &kb, note_id).await
+    }
+
+    pub async fn create_share_link(
+        &self,
+        kb_id: &str,
+        note_id: &str,
+        password: Option<&str>,
+        expire_days: Option<u32>,
+    ) -> CoreResult<ShareLinkInfo> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        self.adapter
+            .create_share_link(&session, &kb, note_id, password, expire_days)
+            .await
+    }
+
+    pub async fn revoke_share_link(
+        &self,
+        kb_id: &str,
+        note_id: &str,
+        share_id: Option<&str>,
+    ) -> CoreResult<()> {
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
+        let kb = {
+            let store = self.store.lock().expect("store lock poisoned");
+            store
+                .get_kb(kb_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
+        };
+        self.adapter
+            .revoke_share_link(&session, &kb, note_id, share_id)
+            .await
     }
 
     pub async fn fetch_revision(

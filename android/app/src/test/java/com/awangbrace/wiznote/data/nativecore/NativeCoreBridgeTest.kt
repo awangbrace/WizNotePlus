@@ -69,4 +69,62 @@ class NativeCoreBridgeTest {
         assertTrue(thrown is NativeCoreException)
         assertTrue(thrown!!.message!!.contains("301"))
     }
+
+    @Test
+    fun adapter_normalizesFolderPathsBetweenCoreAndAndroid() {
+        assertEquals("/", NativeCoreRepositoryAdapter.toAndroidCategory("/"))
+        assertEquals("/Docs/Sub/", NativeCoreRepositoryAdapter.toAndroidCategory("/Docs/Sub"))
+        assertEquals("/Docs/Sub", NativeCoreRepositoryAdapter.stripTrailingSlashForCore("/Docs/Sub/"))
+        assertEquals("/Docs/New", NativeCoreRepositoryAdapter.toCoreFolderPath("/Docs/", "New"))
+        assertEquals("/RootChild", NativeCoreRepositoryAdapter.toCoreFolderPath("/", "RootChild"))
+    }
+
+    @Test
+    fun adapter_mapsNativeNoteRecordPreservingStarredAndTags() {
+        val rec = NativeNoteRecord(
+            kbId = "kb-1",
+            noteId = "doc-42",
+            folderPath = "/Work/AI",
+            title = "Spec.md",
+            format = "md",
+            body = "# Heading\nContent",
+            remoteVersion = 7L,
+            dirty = false,
+            updatedAt = 1_700_000_000_000L,
+            tagIds = listOf("tagA", "tagB")
+        )
+        val entity = NativeCoreRepositoryAdapter.toNoteEntity(rec, existing = null)
+        assertEquals("doc-42", entity.docGuid)
+        assertEquals("/Work/AI/", entity.category)
+        assertEquals("# Heading\nContent", entity.markdownContent)
+        assertEquals("tagA*tagB", entity.tags)
+        assertTrue(entity.isMarkdown)
+        assertFalse(entity.hasPendingUpload)
+    }
+
+    @Test
+    fun parseShareLinkInfoEnvelope() {
+        val raw = """
+            {
+              "ok": true,
+              "data": {
+                "kb_id": "kb-1",
+                "note_id": "doc-1",
+                "share_id": "sh-1",
+                "share_url": "https://example.invalid/wapp/pages/view/share/s/sh-1",
+                "password": "abcd",
+                "expire_days": 7,
+                "fallback_web_url": "https://example.invalid/wapp/pages/view/share/create?kbGuid=kb-1&docGuid=doc-1"
+              }
+            }
+        """.trimIndent()
+        val info: NativeShareLinkInfo = NativeNoteCore.parseEnvelope(raw, NativeShareLinkInfo::class.java)
+        assertEquals("kb-1", info.kbId)
+        assertEquals("doc-1", info.noteId)
+        assertEquals("sh-1", info.shareId)
+        assertEquals("https://example.invalid/wapp/pages/view/share/s/sh-1", info.shareUrl)
+        assertEquals("abcd", info.password)
+        assertEquals(7, info.expireDays)
+    }
+
 }

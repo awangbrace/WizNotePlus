@@ -193,6 +193,9 @@ fun NoteEditorScreen(
     var showMoreMenu by remember { mutableStateOf(false) }
     var showAttachmentsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
+    var showShareLinkDialog by remember { mutableStateOf(false) }
+    var sharePasswordInput by remember { mutableStateOf("") }
+    var shareExpireDaysInput by remember { mutableStateOf("") }
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
     var showUnsavedDialog by remember { mutableStateOf(false) }
 
@@ -419,6 +422,17 @@ fun NoteEditorScreen(
                                     showMoreMenu = false
                                     viewModel.loadActiveNoteHistory()
                                     showHistorySheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.Link, null) },
+                                text = { Text("共享外链") },
+                                onClick = {
+                                    showMoreMenu = false
+                                    viewModel.clearActiveShareLinkState()
+                                    sharePasswordInput = ""
+                                    shareExpireDaysInput = ""
+                                    showShareLinkDialog = true
                                 }
                             )
                             DropdownMenuItem(
@@ -1089,6 +1103,119 @@ fun NoteEditorScreen(
                 }
             }
         }
+    }
+
+    if (showShareLinkDialog) {
+        val shareInfo = uiState.activeShareLink
+        AlertDialog(
+            onDismissRequest = { showShareLinkDialog = false },
+            title = { Text("共享外链") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "通过共享内核向 WizServer 生成公开或加密外链。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    androidx.compose.material3.OutlinedTextField(
+                        value = sharePasswordInput,
+                        onValueChange = { sharePasswordInput = it },
+                        label = { Text("访问密码（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    androidx.compose.material3.OutlinedTextField(
+                        value = shareExpireDaysInput,
+                        onValueChange = { s -> shareExpireDaysInput = s.filter { it.isDigit() } },
+                        label = { Text("有效天数（留空为永久）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (uiState.isShareLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    uiState.shareError?.let { err ->
+                        Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (shareInfo != null) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text("外链地址：", style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    shareInfo.shareUrl,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                shareInfo.password?.takeIf { it.isNotBlank() }?.let { pwd ->
+                                    Text("提取密码：$pwd", style = MaterialTheme.typography.bodySmall)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = {
+                                        val shareText = if (!shareInfo.password.isNullOrBlank()) {
+                                            "${shareInfo.shareUrl} (密码: ${shareInfo.password})"
+                                        } else {
+                                            shareInfo.shareUrl
+                                        }
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                        cm.setPrimaryClip(android.content.ClipData.newPlainText("WizNote Share Link", shareText))
+                                        Toast.makeText(context, "已复制共享外链", Toast.LENGTH_SHORT).show()
+                                    }) {
+                                        Text("复制")
+                                    }
+                                    TextButton(onClick = {
+                                        val shareText = if (!shareInfo.password.isNullOrBlank()) {
+                                            "${shareInfo.shareUrl} (密码: ${shareInfo.password})"
+                                        } else {
+                                            shareInfo.shareUrl
+                                        }
+                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, title)
+                                            putExtra(Intent.EXTRA_TEXT, shareText)
+                                        }
+                                        context.startActivity(Intent.createChooser(sendIntent, "分享外链"))
+                                    }) {
+                                        Text("分享")
+                                    }
+                                    TextButton(
+                                        enabled = !uiState.isShareLoading,
+                                        onClick = { viewModel.revokeActiveNoteShareLink() }
+                                    ) {
+                                        Text("撤销", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !uiState.isShareLoading,
+                    onClick = {
+                        val days = shareExpireDaysInput.toIntOrNull()?.takeIf { it > 0 }
+                        viewModel.createActiveNoteShareLink(
+                            password = sharePasswordInput.trim().ifBlank { null },
+                            expireDays = days
+                        )
+                    }
+                ) {
+                    Text(if (shareInfo == null) "生成外链" else "重新生成")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showShareLinkDialog = false }) {
+                    Text("关闭")
+                }
+            }
+        )
     }
 
     previewImageUrl?.let { imgUrl ->
