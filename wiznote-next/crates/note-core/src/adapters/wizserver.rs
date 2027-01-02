@@ -544,6 +544,94 @@ impl WizServerAdapter {
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0)
     }
+
+    async fn discover_share_base(&self, server_base: &str) -> String {
+        let base = Self::normalize_base(server_base);
+        let endpoints_url = format!("{base}/?p=wiz&c=endpoints");
+        let discovered = match self.current_client().get(&endpoints_url).send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("share_server")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_string())
+                }),
+            _ => None,
+        };
+        Self::resolve_share_base(base, discovered.as_deref())
+    }
+
+    /// Resolves WizServer's `share_server` base URL while preserving the user's HTTPS
+    /// reverse-proxy origin when self-hosted Docker `wizserver` returns an internal `http://` URL.
+    pub fn resolve_share_base(server_base: &str, discovered: Option<&str>) -> String {
+        let base = Self::normalize_base(server_base);
+        let Some(raw) = discovered.map(str::trim).filter(|s| !s.is_empty()) else {
+            return format!("{base}/share");
+        };
+        if raw.starts_with('/') {
+            return format!("{base}{}", raw.trim_end_matches('/'));
+        }
+        if base.starts_with("https://") && raw.starts_with("http://") {
+            let after_scheme = &raw["http://".len()..];
+            let path = match after_scheme.find('/') {
+                Some(idx) => after_scheme[idx..].trim_end_matches('/'),
+                None => "/share",
+            };
+            let suffix = if path.is_empty() { "/share" } else { path };
+            return format!("{base}{suffix}");
+        }
+        raw.trim_end_matches('/').to_string()
+    }
+
+    pub fn normalize_share_url(
+        server_base: &str,
+        share_base: &str,
+        raw_url: Option<&str>,
+        share_id: Option<&str>,
+    ) -> Option<String> {
+        let base = Self::normalize_base(server_base);
+        let sbase = Self::normalize_base(share_base);
+        if let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.starts_with('/') {
+                return Some(format!("{base}{raw}"));
+            }
+            if base.starts_with("https://") && raw.starts_with("http://") {
+                let after_scheme = &raw["http://".len()..];
+                if let Some(idx) = after_scheme.find('/') {
+                    let path_and_query = &after_scheme[idx..];
+                    return Some(format!("{base}{path_and_query}"));
+                }
+            }
+            return Some(raw.to_string());
+        }
+        share_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|sid| format!("{sbase}/s/{sid}"))
+    }
+
+    /// Formats Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.000Z`).
+    pub fn format_iso8601_utc(epoch_secs: u64) -> String {
+        let days = (epoch_secs / 86_400) as i64;
+        let rem = epoch_secs % 86_400;
+        let hour = rem / 3_600;
+        let min = (rem % 3_600) / 60;
+        let sec = rem % 60;
+        // Howard Hinnant's civil-from-days algorithm
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.000Z")
+    }
 }
 
 #[async_trait]
@@ -1490,14 +1578,153 @@ impl SyncAdapter for WizServerAdapter {
             "{server_base}/wapp/pages/view/share/create?kbGuid={}&docGuid={}",
             kb.kb_id, note_id
         );
+        let clean_pwd = password.map(str::trim).filter(|s| !s.is_empty());
+        let clean_days = expire_days.filter(|d| *d > 0);
+
+        // 1. Official WizNote & Docker WizServer Share API:
+        //    Discover `share_server` from `GET /?p=wiz&c=endpoints` (fallback: `{server_base}/share`),
+        //    then `POST {share_server}/api/shares` (form-urlencoded, `api_version=4`),
+        //    and optional `PUT {share_server}/api/shares/{shareId}` for password / expiry.
+        let share_base = self.discover_share_base(server_base).await;
+        let shares_url = format!("{share_base}/api/shares");
+        let create_form = [
+            ("token", session.token.as_str()),
+            ("kbGuid", kb.kb_id.as_str()),
+            ("documentGuid", note_id),
+            ("api_version", "4"),
+        ];
+        let primary_resp = self
+            .current_client()
+            .post(&shares_url)
+            .header("X-Wiz-Token", &session.token)
+            .form(&create_form)
+            .send()
+            .await?;
+
+        if primary_resp.status() != reqwest::StatusCode::NOT_FOUND
+            && primary_resp.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            let resp: serde_json::Value = primary_resp.error_for_status()?.json().await?;
+            let ret_code = resp
+                .get("return_code")
+                .or_else(|| resp.get("returnCode"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            // 200 = created; 3373 = share link already exists (still returns shareId + shareUrl)
+            if ret_code != 200 && ret_code != 3373 {
+                let msg = resp
+                    .get("return_message")
+                    .or_else(|| resp.get("returnMessage"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("create_share_link failed");
+                return Err(CoreError::Server {
+                    code: ret_code,
+                    message: format!("create_share_link failed: {msg}"),
+                });
+            }
+            let result = resp.get("result").unwrap_or(&resp);
+            let share_id = result
+                .get("shareId")
+                .or_else(|| result.get("share_id"))
+                .or_else(|| result.get("id"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+
+            // Apply optional password / expiration via PUT {share_base}/api/shares/{shareId}
+            if (clean_pwd.is_some() || clean_days.is_some()) && share_id.is_some() {
+                if let Some(ref sid) = share_id {
+                    let put_url = format!("{shares_url}/{sid}");
+                    let mut update_form: Vec<(&str, String)> = vec![
+                        ("token", session.token.clone()),
+                        ("api_version", "4".to_string()),
+                        ("readCountSet", "100000000".to_string()),
+                    ];
+                    if let Some(pwd) = clean_pwd {
+                        update_form.push(("password", pwd.to_string()));
+                    }
+                    if let Some(days) = clean_days {
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let exp_secs = now_secs.saturating_add(u64::from(days) * 86_400);
+                        update_form.push(("expiredAt", Self::format_iso8601_utc(exp_secs)));
+                        update_form.push(("expiredDaysSet", days.to_string()));
+                    } else {
+                        update_form.push(("expiredDaysSet", "100000000".to_string()));
+                    }
+                    let put_resp: serde_json::Value = self
+                        .current_client()
+                        .put(&put_url)
+                        .header("X-Wiz-Token", &session.token)
+                        .form(&update_form)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    let put_code = put_resp
+                        .get("return_code")
+                        .or_else(|| put_resp.get("returnCode"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(200);
+                    if put_code != 200 {
+                        let msg = put_resp
+                            .get("return_message")
+                            .or_else(|| put_resp.get("returnMessage"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("update share options failed");
+                        return Err(CoreError::Server {
+                            code: put_code,
+                            message: format!("create_share_link options failed: {msg}"),
+                        });
+                    }
+                }
+            }
+
+            let raw_share_url = result
+                .get("shareUrl")
+                .or_else(|| result.get("shareLink"))
+                .or_else(|| result.get("share_url"))
+                .or_else(|| result.get("url"))
+                .or_else(|| result.get("link"))
+                .and_then(|v| v.as_str());
+            let share_url =
+                Self::normalize_share_url(server_base, &share_base, raw_share_url, share_id.as_deref())
+                    .ok_or_else(|| CoreError::Server {
+                        code: 500,
+                        message: "create_share_link: server response missing shareUrl/shareId".to_string(),
+                    })?;
+
+            let effective_pwd = clean_pwd
+                .map(String::from)
+                .or_else(|| {
+                    result
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
+            return Ok(ShareLinkInfo {
+                kb_id: kb.kb_id.clone(),
+                note_id: note_id.to_string(),
+                share_id,
+                share_url,
+                password: effective_pwd,
+                expire_days: clean_days,
+                fallback_web_url: Some(fallback_web_url),
+            });
+        }
+
+        // 2. Fallback for custom/extended WizServer exposing `/ks/share/create/{kb}/{doc}`
         let url = format!("{kb_base}/ks/share/create/{}/{}", kb.kb_id, note_id);
         let mut payload = serde_json::Map::new();
         payload.insert("kbGuid".to_string(), serde_json::Value::String(kb.kb_id.clone()));
         payload.insert("docGuid".to_string(), serde_json::Value::String(note_id.to_string()));
-        if let Some(pwd) = password.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pwd) = clean_pwd {
             payload.insert("password".to_string(), serde_json::Value::String(pwd.to_string()));
         }
-        if let Some(days) = expire_days.filter(|d| *d > 0) {
+        if let Some(days) = clean_days {
             payload.insert("expireDays".to_string(), serde_json::Value::from(days));
         }
 
@@ -1520,37 +1747,27 @@ impl SyncAdapter for WizServerAdapter {
             .or_else(|| result.get("id"))
             .and_then(|v| v.as_str())
             .map(String::from);
-        let share_url = result
-            .get("shareLink")
+        let raw_share_url = result
+            .get("shareUrl")
+            .or_else(|| result.get("shareLink"))
             .or_else(|| result.get("share_url"))
             .or_else(|| result.get("url"))
             .or_else(|| result.get("link"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| {
-                if s.starts_with('/') {
-                    format!("{server_base}{s}")
-                } else {
-                    s.to_string()
-                }
-            })
-            .or_else(|| {
-                share_id
-                    .as_ref()
-                    .map(|sid| format!("{server_base}/wapp/pages/view/share/s/{sid}"))
-            })
-            .ok_or_else(|| CoreError::Server {
-                code: 500,
-                message: "create_share_link: server response missing shareLink/shareId".to_string(),
-            })?;
+            .and_then(|v| v.as_str());
+        let share_url =
+            Self::normalize_share_url(server_base, &share_base, raw_share_url, share_id.as_deref())
+                .ok_or_else(|| CoreError::Server {
+                    code: 500,
+                    message: "create_share_link: server response missing shareLink/shareId".to_string(),
+                })?;
 
         Ok(ShareLinkInfo {
             kb_id: kb.kb_id.clone(),
             note_id: note_id.to_string(),
             share_id,
             share_url,
-            password: password.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
-            expire_days: expire_days.filter(|d| *d > 0),
+            password: clean_pwd.map(String::from),
+            expire_days: clean_days,
             fallback_web_url: Some(fallback_web_url),
         })
     }
@@ -1562,6 +1779,41 @@ impl SyncAdapter for WizServerAdapter {
         note_id: &str,
         share_id: Option<&str>,
     ) -> CoreResult<()> {
+        let server_base = session.server_url.trim_end_matches('/');
+        if let Some(sid) = share_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let share_base = self.discover_share_base(server_base).await;
+            let del_url = format!("{share_base}/api/shares/{sid}");
+            let del_resp = self
+                .current_client()
+                .delete(&del_url)
+                .header("X-Wiz-Token", &session.token)
+                .query(&[("token", session.token.as_str()), ("api_version", "4")])
+                .send()
+                .await?;
+            if del_resp.status() != reqwest::StatusCode::NOT_FOUND
+                && del_resp.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                let resp: serde_json::Value = del_resp.error_for_status()?.json().await?;
+                let ret_code = resp
+                    .get("return_code")
+                    .or_else(|| resp.get("returnCode"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(200);
+                if ret_code != 200 {
+                    let msg = resp
+                        .get("return_message")
+                        .or_else(|| resp.get("returnMessage"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("revoke_share_link failed");
+                    return Err(CoreError::Server {
+                        code: ret_code,
+                        message: format!("revoke_share_link failed: {msg}"),
+                    });
+                }
+                return Ok(());
+            }
+        }
+
         let kb_base = Self::normalize_base(&kb.server_url);
         let url = format!("{kb_base}/ks/share/delete/{}/{}", kb.kb_id, note_id);
         let mut payload = serde_json::Map::new();

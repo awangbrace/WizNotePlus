@@ -1190,3 +1190,47 @@ fn parse_sha256_fingerprint_normalizes_and_validates() {
     assert!(WizServerAdapter::parse_sha256_fingerprint(&"zz".repeat(32)).is_err());
 }
 
+#[test]
+fn wizserver_share_base_and_url_normalization() {
+    assert_eq!(
+        WizServerAdapter::resolve_share_base("https://120.26.116.164:9005/", None),
+        "https://120.26.116.164:9005/share"
+    );
+    assert_eq!(
+        WizServerAdapter::resolve_share_base(
+            "https://120.26.116.164:9005",
+            Some("http://120.26.116.164:9005/share/")
+        ),
+        "https://120.26.116.164:9005/share"
+    );
+    assert_eq!(
+        WizServerAdapter::resolve_share_base("https://as.wiz.cn", Some("https://fromwiz.com/share")),
+        "https://fromwiz.com/share"
+    );
+    assert_eq!(
+        WizServerAdapter::normalize_share_url(
+            "https://120.26.116.164:9005",
+            "https://120.26.116.164:9005/share",
+            Some("http://120.26.116.164:9005/wapp/pages/view/share/s/abc123"),
+            Some("abc123")
+        )
+        .as_deref(),
+        Some("https://120.26.116.164:9005/wapp/pages/view/share/s/abc123")
+    );
+    assert_eq!(
+        WizServerAdapter::normalize_share_url(
+            "https://120.26.116.164:9005",
+            "https://120.26.116.164:9005/share",
+            None,
+            Some("abc123")
+        )
+        .as_deref(),
+        Some("https://120.26.116.164:9005/share/s/abc123")
+    );
+    assert_eq!(
+        WizServerAdapter::format_iso8601_utc(1_704_067_200),
+        "2024-01-01T00:00:00.000Z"
+    );
+}
+
+
