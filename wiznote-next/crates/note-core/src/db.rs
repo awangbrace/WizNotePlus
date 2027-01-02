@@ -993,7 +993,11 @@ impl LocalStore {
         Ok(changed > 0)
     }
 
-    pub fn list_pending_ops(&self, kb_id: Option<&str>) -> CoreResult<Vec<PendingOpRecord>> {
+    pub fn list_pending_ops(
+        &self,
+        kb_id: Option<&str>,
+        account_id: Option<&str>,
+    ) -> CoreResult<Vec<PendingOpRecord>> {
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok(PendingOpRecord {
                 op_id: r.get(0)?,
@@ -1010,54 +1014,98 @@ impl LocalStore {
                 created_at: r.get(11)?,
             })
         };
-        if let Some(kb) = kb_id {
+        match (kb_id, account_id) {
+            (Some(kb), Some(acc)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
+                            op_type, payload_json, retry_count, next_retry_at, last_error, created_at
+                     FROM pending_ops WHERE kb_id = ?1 AND account_id = ?2 ORDER BY created_at ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![kb, acc], map_row)?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            }
+            (Some(kb), None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
+                            op_type, payload_json, retry_count, next_retry_at, last_error, created_at
+                     FROM pending_ops WHERE kb_id = ?1 ORDER BY created_at ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![kb], map_row)?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            }
+            (None, Some(acc)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
+                            op_type, payload_json, retry_count, next_retry_at, last_error, created_at
+                     FROM pending_ops WHERE account_id = ?1 ORDER BY created_at ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![acc], map_row)?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            }
+            (None, None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
+                            op_type, payload_json, retry_count, next_retry_at, last_error, created_at
+                     FROM pending_ops ORDER BY created_at ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], map_row)?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            }
+        }
+    }
+
+    pub fn list_ready_pending_ops(
+        &self,
+        now_ms: i64,
+        account_id: Option<&str>,
+    ) -> CoreResult<Vec<PendingOpRecord>> {
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(PendingOpRecord {
+                op_id: r.get(0)?,
+                idempotency_key: r.get(1)?,
+                account_id: r.get(2)?,
+                kb_id: r.get(3)?,
+                entity_type: r.get(4)?,
+                entity_id: r.get(5)?,
+                op_type: r.get(6)?,
+                payload_json: r.get(7)?,
+                retry_count: r.get(8)?,
+                next_retry_at: r.get(9)?,
+                last_error: r.get(10)?,
+                created_at: r.get(11)?,
+            })
+        };
+        if let Some(acc) = account_id {
             let mut stmt = self.conn.prepare(
                 "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
                         op_type, payload_json, retry_count, next_retry_at, last_error, created_at
-                 FROM pending_ops WHERE kb_id = ?1 ORDER BY created_at ASC",
+                 FROM pending_ops
+                 WHERE account_id = ?1 AND next_retry_at <= ?2 AND retry_count < 8
+                 ORDER BY created_at ASC",
             )?;
             let rows = stmt
-                .query_map(params![kb], map_row)?
+                .query_map(params![acc, now_ms], map_row)?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
                         op_type, payload_json, retry_count, next_retry_at, last_error, created_at
-                 FROM pending_ops ORDER BY created_at ASC",
+                 FROM pending_ops WHERE next_retry_at <= ?1 AND retry_count < 8 ORDER BY created_at ASC",
             )?;
             let rows = stmt
-                .query_map([], map_row)?
+                .query_map(params![now_ms], map_row)?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         }
-    }
-
-    pub fn list_ready_pending_ops(&self, now_ms: i64) -> CoreResult<Vec<PendingOpRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT op_id, idempotency_key, account_id, kb_id, entity_type, entity_id,
-                    op_type, payload_json, retry_count, next_retry_at, last_error, created_at
-             FROM pending_ops WHERE next_retry_at <= ?1 AND retry_count < 8 ORDER BY created_at ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![now_ms], |r| {
-                Ok(PendingOpRecord {
-                    op_id: r.get(0)?,
-                    idempotency_key: r.get(1)?,
-                    account_id: r.get(2)?,
-                    kb_id: r.get(3)?,
-                    entity_type: r.get(4)?,
-                    entity_id: r.get(5)?,
-                    op_type: r.get(6)?,
-                    payload_json: r.get(7)?,
-                    retry_count: r.get(8)?,
-                    next_retry_at: r.get(9)?,
-                    last_error: r.get(10)?,
-                    created_at: r.get(11)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
     }
 
     pub fn mark_op_failed(&self, op_id: &str, err: &str, next_retry_at: i64) -> CoreResult<()> {

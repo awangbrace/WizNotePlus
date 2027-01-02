@@ -34,12 +34,18 @@ fn persist_session_file(
     session: &note_core::models::Session,
     tls_ca_pem: Option<&str>,
     trust_self_signed: bool,
+    tls_allow_fingerprint: Option<&str>,
 ) -> Result<(), String> {
     if !session.token.is_empty() {
         session_secret::store_token(&session.account_id, &session.token)?;
     }
-    let json = note_core::session_file::encode_disk_session(session, tls_ca_pem, trust_self_signed)
-        .map_err(|err| format!("failed to serialize session.json: {err}"))?;
+    let json = note_core::session_file::encode_disk_session_with_tls(
+        session,
+        tls_ca_pem,
+        trust_self_signed,
+        tls_allow_fingerprint,
+    )
+    .map_err(|err| format!("failed to serialize session.json: {err}"))?;
     write_private_file(path, &json)
 }
 
@@ -64,6 +70,7 @@ fn remember_account(
     session: &note_core::models::Session,
     tls_ca_pem: Option<&str>,
     trust_self_signed: bool,
+    tls_allow_fingerprint: Option<&str>,
 ) -> Result<(), String> {
     let mut accounts = read_accounts(path);
     note_core::session_file::upsert_saved_account(
@@ -76,6 +83,10 @@ fn remember_account(
             personal_kb_server: session.personal_kb_server.clone(),
             tls_ca_pem: tls_ca_pem.map(|s| s.to_string()),
             trust_self_signed,
+            tls_allow_fingerprint: tls_allow_fingerprint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
         },
     );
     write_accounts(path, &accounts)
@@ -115,6 +126,8 @@ struct SessionInfo {
     server_url: String,
     user_id: String,
     is_offline_demo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    persistence_warning: Option<String>,
 }
 
 #[tauri::command]
@@ -133,11 +146,17 @@ fn get_saved_session(state: State<'_, AppState>) -> Option<SessionInfo> {
         server_url: session.server_url,
         user_id: session.user_id,
         is_offline_demo: false,
+        persistence_warning: None,
     })
 }
 
 #[tauri::command]
 fn logout(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(session) = state.core.current_session() {
+        if let Err(err) = session_secret::delete_token(&session.account_id) {
+            eprintln!("failed to clear keyring token on logout: {err}");
+        }
+    }
     state.core.logout();
     let _ = std::fs::remove_file(&state.session_file);
     Ok(())
@@ -146,6 +165,7 @@ fn logout(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionInfo, String> {
     let tls_ca_pem = req.tls_ca_pem.clone();
+    let tls_fingerprint = req.tls_fingerprint.clone();
     let trust_self_signed = req.trust_self_signed;
     let session = state
         .core
@@ -159,10 +179,24 @@ async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionI
         })
         .await
         .map_err(|e| e.to_string())?;
-    if let Err(err) = persist_session_file(&state.session_file, &session, tls_ca_pem.as_deref(), trust_self_signed) {
+    let mut persistence_warning = None;
+    if let Err(err) = persist_session_file(
+        &state.session_file,
+        &session,
+        tls_ca_pem.as_deref(),
+        trust_self_signed,
+        tls_fingerprint.as_deref(),
+    ) {
         eprintln!("failed to persist session: {err}");
+        persistence_warning = Some(format!("系统密钥环不可用，重启应用后需重新登录：{err}"));
     }
-    if let Err(err) = remember_account(&state.accounts_file, &session, tls_ca_pem.as_deref(), trust_self_signed) {
+    if let Err(err) = remember_account(
+        &state.accounts_file,
+        &session,
+        tls_ca_pem.as_deref(),
+        trust_self_signed,
+        tls_fingerprint.as_deref(),
+    ) {
         eprintln!("failed to remember account: {err}");
     }
     Ok(SessionInfo {
@@ -170,6 +204,7 @@ async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionI
         server_url: session.server_url,
         user_id: session.user_id,
         is_offline_demo: false,
+        persistence_warning,
     })
 }
 
@@ -509,7 +544,11 @@ fn switch_account(state: State<'_, AppState>, account_id: String) -> Result<Sess
         .ok_or_else(|| "该账号需要重新登录".to_string())?;
     state
         .adapter
-        .configure_tls(saved.tls_ca_pem.as_deref(), saved.trust_self_signed)
+        .configure_tls_with_fingerprint(
+            saved.tls_ca_pem.as_deref(),
+            saved.trust_self_signed,
+            saved.tls_allow_fingerprint.as_deref(),
+        )
         .map_err(|err| err.to_string())?;
     let session = note_core::models::Session {
         account_id: saved.account_id.clone(),
@@ -524,6 +563,7 @@ fn switch_account(state: State<'_, AppState>, account_id: String) -> Result<Sess
         &session,
         saved.tls_ca_pem.as_deref(),
         saved.trust_self_signed,
+        saved.tls_allow_fingerprint.as_deref(),
     )?;
     state.core.restore_session(session);
     Ok(SessionInfo {
@@ -531,6 +571,7 @@ fn switch_account(state: State<'_, AppState>, account_id: String) -> Result<Sess
         server_url: saved.server_url,
         user_id: saved.user_id,
         is_offline_demo: false,
+        persistence_warning: None,
     })
 }
 
@@ -609,6 +650,7 @@ fn main() {
                                     &loaded.session,
                                     loaded.tls_ca_pem.as_deref(),
                                     loaded.trust_self_signed,
+                                    loaded.tls_allow_fingerprint.as_deref(),
                                 ) {
                                     eprintln!("failed to rewrite session.json without token: {err}");
                                 }
@@ -627,9 +669,10 @@ fn main() {
                             },
                         };
                         if !token.is_empty() {
-                            if let Err(err) = adapter.configure_tls(
+                            if let Err(err) = adapter.configure_tls_with_fingerprint(
                                 loaded.tls_ca_pem.as_deref(),
                                 loaded.trust_self_signed,
+                                loaded.tls_allow_fingerprint.as_deref(),
                             ) {
                                 eprintln!("failed to restore TLS config: {err}");
                             }
@@ -640,6 +683,7 @@ fn main() {
                                 &session,
                                 loaded.tls_ca_pem.as_deref(),
                                 loaded.trust_self_signed,
+                                loaded.tls_allow_fingerprint.as_deref(),
                             ) {
                                 eprintln!("failed to remember restored account: {err}");
                             }

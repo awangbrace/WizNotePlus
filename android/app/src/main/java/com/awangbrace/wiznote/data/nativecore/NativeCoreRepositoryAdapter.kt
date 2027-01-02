@@ -27,19 +27,31 @@ class NativeCoreRepositoryAdapter(
         get() = NativeNoteCore.isLibraryLoaded
 
     suspend fun ensureSession() {
-        val current = runCatching { NativeNoteCore.currentSession() }.getOrNull()
-        if (current != null && current.token.isNotBlank()) return
-
         val savedToken = sessionStore.token?.takeIf { it.isNotBlank() }
         val savedKbGuid = sessionStore.kbGuid.takeIf { it.isNotBlank() }
         val savedUserId = sessionStore.userId.takeIf { it.isNotBlank() }
-        if (savedToken != null && savedKbGuid != null && savedUserId != null) {
+        val normalizedServer = sessionStore.serverUrl.trim().trimEnd('/')
+        val expectedAccountId = savedUserId?.let {
+            "${normalizedServer.lowercase()}::${it.trim().lowercase()}"
+        }
+
+        val current = runCatching { NativeNoteCore.currentSession() }.getOrNull()
+        if (current != null && current.token.isNotBlank()) {
+            val tokenMatches = savedToken == null || current.token == savedToken
+            val accountMatches = expectedAccountId == null || current.accountId == expectedAccountId
+            val kbMatches = savedKbGuid == null || current.personalKbId == savedKbGuid
+            if (tokenMatches && accountMatches && kbMatches) {
+                return
+            }
+        }
+
+        if (savedToken != null && savedKbGuid != null && savedUserId != null && expectedAccountId != null) {
             val restored = NativeSession(
-                accountId = "${sessionStore.serverUrl}:$savedUserId",
+                accountId = expectedAccountId,
                 userId = savedUserId,
-                serverUrl = sessionStore.serverUrl,
+                serverUrl = normalizedServer,
                 personalKbId = savedKbGuid,
-                personalKbServer = sessionStore.effectiveKbBaseUrl,
+                personalKbServer = sessionStore.effectiveKbBaseUrl.trim().trimEnd('/'),
                 token = savedToken
             )
             NativeNoteCore.restoreSession(

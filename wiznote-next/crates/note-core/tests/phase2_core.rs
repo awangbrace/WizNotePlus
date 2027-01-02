@@ -1062,3 +1062,118 @@ async fn resolve_conflict_keep_remote_and_keep_both() {
     assert_eq!(remote.body, "REMOTE VERSION");
     assert!(facade.get_note("kb-personal", &copy_id).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn pending_ops_are_isolated_per_account() {
+    let adapter = Arc::new(MockAdapter::default());
+    let store = LocalStore::open_in_memory().unwrap();
+    let facade = NoteCoreFacade::new(store, adapter.clone());
+
+    facade
+        .login(LoginRequest {
+            server_url: "https://mock".to_string(),
+            user_id: "alice".to_string(),
+            password: "pw".to_string(),
+            tls_ca_pem: None,
+            tls_allow_fingerprint: None,
+            trust_self_signed: false,
+        })
+        .await
+        .unwrap();
+    facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: Some("alice-offline-1".to_string()),
+            folder_path: "/".to_string(),
+            title: "Alice.md".to_string(),
+            body: "secret".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    assert_eq!(facade.list_pending_ops(None).unwrap().len(), 1);
+
+    // Switch session to another account sharing the same SQLite DB.
+    facade.restore_session(Session {
+        account_id: "https://mock::bob".to_string(),
+        user_id: "bob".to_string(),
+        server_url: "https://mock".to_string(),
+        personal_kb_id: "kb-bob".to_string(),
+        personal_kb_server: "https://mock".to_string(),
+        token: "bob-token".to_string(),
+    });
+    assert_eq!(facade.list_pending_ops(None).unwrap().len(), 0);
+    let report = facade.flush_pending_ops().await.unwrap();
+    assert_eq!(report.succeeded, 0);
+    assert_eq!(*adapter.upsert_calls.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn resolve_conflict_queues_remote_delete_when_copy_already_synced() {
+    let adapter = Arc::new(MockAdapter::default());
+    let store = LocalStore::open_in_memory().unwrap();
+    let facade = NoteCoreFacade::new(store, adapter.clone());
+    facade
+        .login(LoginRequest {
+            server_url: "https://mock".to_string(),
+            user_id: "alice".to_string(),
+            password: "pw".to_string(),
+            tls_ca_pem: None,
+            tls_allow_fingerprint: None,
+            trust_self_signed: false,
+        })
+        .await
+        .unwrap();
+    let saved = facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: Some("doc-sync-copy".to_string()),
+            folder_path: "/".to_string(),
+            title: "Doc.md".to_string(),
+            body: "v1".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    facade.flush_pending_ops().await.unwrap();
+
+    *adapter.conflict_once.lock().unwrap() = true;
+    facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: Some(saved.note_id.clone()),
+            folder_path: "/".to_string(),
+            title: "Doc.md".to_string(),
+            body: "local edit".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    let first_flush = facade.flush_pending_ops().await.unwrap();
+    let copy_id = first_flush.conflict_copies[0].copy_note_id.clone();
+
+    // Flush a second time so the conflict copy itself is uploaded (remote_version > 0).
+    let second_flush = facade.flush_pending_ops().await.unwrap();
+    assert_eq!(second_flush.succeeded, 1);
+    let synced_copy = facade.get_note("kb-personal", &copy_id).unwrap().unwrap();
+    assert!(synced_copy.remote_version > 0);
+
+    // Resolving with keep_remote must queue a remote delete op for the synced conflict copy.
+    facade
+        .resolve_conflict("kb-personal", &copy_id, "keep_remote")
+        .unwrap();
+    let ops = facade.list_pending_ops(Some("kb-personal")).unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entity_id, copy_id);
+    assert_eq!(ops[0].op_type, "delete");
+}
+
+#[test]
+fn parse_sha256_fingerprint_normalizes_and_validates() {
+    use note_core::adapters::wizserver::WizServerAdapter;
+    let raw = "SHA256:AA:BB:cc:dd:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:01:23:45:67:89:ab:cd:ef:fe:dc:ba:98";
+    let parsed = WizServerAdapter::parse_sha256_fingerprint(raw).unwrap();
+    assert_eq!(parsed[0], 0xaa);
+    assert_eq!(parsed[1], 0xbb);
+    assert_eq!(parsed[31], 0x98);
+    assert!(WizServerAdapter::parse_sha256_fingerprint("too-short").is_err());
+    assert!(WizServerAdapter::parse_sha256_fingerprint(&"zz".repeat(32)).is_err());
+}
+

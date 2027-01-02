@@ -1194,15 +1194,6 @@ class WizRepository(
             val safeName = att.name.ifBlank { "${att.attGuid}.bin" }.replace("/", "_")
             val attDir = File(cacheDir, "attachments").apply { mkdirs() }
             val outFile = File(attDir, safeName)
-            if (nativeAdapter.isAvailable && att.name.isNotBlank()) {
-                val bytes = runCatching {
-                    nativeAdapter.downloadResourceBytes(docGuid, att.name, kbGuid)
-                }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty()) {
-                    outFile.writeBytes(bytes)
-                    return@withContext outFile
-                }
-            }
             val kbBase = resolveKbBase(kbGuid)
             val body = httpFactory.getApiService().downloadObject(
                 url = "$kbBase/ks/object/download/$kbGuid/$docGuid",

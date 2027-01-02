@@ -224,4 +224,15 @@ class NativeCoreBridgeTest {
         assertEquals(listOf("d-2", "d-1"), hits.map { it.docGuid })
     }
 
+    @Test
+    fun kbMarkdownZipEntryPathDeduplicatesCollidingPrefixes() {
+        val used = mutableSetOf<String>()
+        val p1 = com.awangbrace.wiznote.domain.KbMarkdownZip.entryPath("/Docs", "Note.md", "019500-aaa", true, used)
+        val p2 = com.awangbrace.wiznote.domain.KbMarkdownZip.entryPath("/Docs", "Note.md", "019500-bbb", true, used)
+        val p3 = com.awangbrace.wiznote.domain.KbMarkdownZip.entryPath("/Docs", "Note.md", "019500-ccc", true, used)
+        assertEquals("Docs/Note.md", p1)
+        assertEquals("Docs/Note-019500.md", p2)
+        assertEquals("Docs/Note-019500-2.md", p3)
+    }
+
 }

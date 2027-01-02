@@ -38,7 +38,11 @@ object KbMarkdownZip {
         if (!used.add(path)) {
             val suffix = noteId.take(6).ifBlank { "dup" }
             path = join("$base-$suffix$ext")
-            used.add(path)
+            var seq = 2
+            while (!used.add(path)) {
+                path = join("$base-$suffix-$seq$ext")
+                seq += 1
+            }
         }
         return path
     }

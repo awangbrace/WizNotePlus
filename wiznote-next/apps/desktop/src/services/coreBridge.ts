@@ -60,6 +60,7 @@ export interface SessionInfo {
   serverUrl: string;
   userId: string;
   isOfflineDemo: boolean;
+  persistenceWarning?: string;
 }
 
 export interface AppVersionInfo {

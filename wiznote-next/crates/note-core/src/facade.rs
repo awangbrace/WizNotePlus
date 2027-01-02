@@ -326,8 +326,9 @@ impl NoteCoreFacade {
     }
 
     pub fn list_pending_ops(&self, kb_id: Option<&str>) -> CoreResult<Vec<PendingOpRecord>> {
+        let account_id = self.current_session().map(|s| s.account_id);
         let store = self.store.lock().expect("store lock poisoned");
-        store.list_pending_ops(kb_id)
+        store.list_pending_ops(kb_id, account_id.as_deref())
     }
 
     pub fn retry_pending_op(&self, op_id: &str) -> CoreResult<()> {
@@ -908,8 +909,39 @@ impl NoteCoreFacade {
     }
 
     fn discard_conflict_copy(&self, kb_id: &str, copy_note_id: &str) -> CoreResult<()> {
+        let ts = now_ms();
+        let session_account_id = self
+            .current_session()
+            .map(|s| s.account_id)
+            .unwrap_or_else(|| "local".to_string());
         let store = self.store.lock().expect("store lock poisoned");
+        let existing = store.get_note_record(kb_id, copy_note_id)?;
         store.delete_pending_ops_for_note(kb_id, copy_note_id)?;
+        if let Some(copy) = existing {
+            if copy.remote_version > 0 && !copy.is_deleted {
+                let account_id = if copy.account_id.is_empty() {
+                    session_account_id
+                } else {
+                    copy.account_id
+                };
+                let payload = serde_json::json!({
+                    "note_id": copy_note_id,
+                    "base_version": copy.remote_version,
+                });
+                let idem_key = format!("note:delete:{kb_id}:{copy_note_id}:{ts}");
+                store.enqueue_pending_op(
+                    &Uuid::now_v7().to_string(),
+                    &idem_key,
+                    &account_id,
+                    kb_id,
+                    "note",
+                    copy_note_id,
+                    "delete",
+                    &payload.to_string(),
+                    ts,
+                )?;
+            }
+        }
         store.purge_note_local(kb_id, copy_note_id)
     }
 
@@ -946,7 +978,7 @@ impl NoteCoreFacade {
         let now = now_ms();
         let ops = {
             let store = self.store.lock().expect("store lock poisoned");
-            store.list_ready_pending_ops(now)?
+            store.list_ready_pending_ops(now, Some(&session.account_id))?
         };
 
         let mut report = FlushReport::default();
@@ -965,6 +997,10 @@ impl NoteCoreFacade {
                 report.skipped += 1;
                 continue;
             };
+            if op.account_id != session.account_id {
+                report.skipped += 1;
+                continue;
+            }
             if kb.is_read_only {
                 let store = self.store.lock().expect("store lock poisoned");
                 store.mark_op_failed(&op.op_id, "read-only knowledge base", now + 600_000)?;

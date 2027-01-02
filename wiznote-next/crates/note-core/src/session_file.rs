@@ -9,6 +9,7 @@ pub struct DiskSession {
     pub session: Session,
     pub tls_ca_pem: Option<String>,
     pub trust_self_signed: bool,
+    pub tls_allow_fingerprint: Option<String>,
     /// Token found in an older file. Caller should move it to the OS keyring
     /// and rewrite the file with [`encode_disk_session`].
     pub legacy_token: Option<String>,
@@ -28,6 +29,8 @@ struct DiskFile<'a> {
     session: DiskBody<'a>,
     tls_ca_pem: Option<&'a str>,
     trust_self_signed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls_allow_fingerprint: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -48,12 +51,23 @@ struct RawFile {
     tls_ca_pem: Option<String>,
     #[serde(default)]
     trust_self_signed: bool,
+    #[serde(default)]
+    tls_allow_fingerprint: Option<String>,
 }
 
 pub fn encode_disk_session(
     session: &Session,
     tls_ca_pem: Option<&str>,
     trust_self_signed: bool,
+) -> Result<String, serde_json::Error> {
+    encode_disk_session_with_tls(session, tls_ca_pem, trust_self_signed, None)
+}
+
+pub fn encode_disk_session_with_tls(
+    session: &Session,
+    tls_ca_pem: Option<&str>,
+    trust_self_signed: bool,
+    tls_allow_fingerprint: Option<&str>,
 ) -> Result<String, serde_json::Error> {
     let file = DiskFile {
         session: DiskBody {
@@ -65,6 +79,7 @@ pub fn encode_disk_session(
         },
         tls_ca_pem,
         trust_self_signed,
+        tls_allow_fingerprint: tls_allow_fingerprint.map(str::trim).filter(|s| !s.is_empty()),
     };
     serde_json::to_string_pretty(&file)
 }
@@ -87,6 +102,10 @@ pub fn decode_disk_session(raw: &str) -> Result<DiskSession, serde_json::Error> 
         },
         tls_ca_pem: raw_file.tls_ca_pem,
         trust_self_signed: raw_file.trust_self_signed,
+        tls_allow_fingerprint: raw_file
+            .tls_allow_fingerprint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         legacy_token,
     })
 }
@@ -103,6 +122,8 @@ pub struct SavedAccount {
     pub tls_ca_pem: Option<String>,
     #[serde(default)]
     pub trust_self_signed: bool,
+    #[serde(default)]
+    pub tls_allow_fingerprint: Option<String>,
 }
 
 pub fn encode_account_index(accounts: &[SavedAccount]) -> Result<String, serde_json::Error> {
@@ -207,6 +228,7 @@ mod tests {
                 personal_kb_server: "https://wiz.local".into(),
                 tls_ca_pem: None,
                 trust_self_signed: true,
+                tls_allow_fingerprint: None,
             },
         );
         upsert_saved_account(
@@ -219,6 +241,7 @@ mod tests {
                 personal_kb_server: "https://wiz.local".into(),
                 tls_ca_pem: Some("PEM".into()),
                 trust_self_signed: true,
+                tls_allow_fingerprint: Some("aa:bb".into()),
             },
         );
         assert_eq!(accounts.len(), 1);

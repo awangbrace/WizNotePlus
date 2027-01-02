@@ -219,14 +219,21 @@ export function App() {
   const [activeNoteId, setActiveNoteId] = useState<string>(INITIAL_NOTES[0].note_id);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [sortBy, setSortBy] = useState<"updated" | "title">("updated");
-  const [pinnedKeys, setPinnedKeys] = useState<Set<string>>(() => {
+  const pinnedStorageKey = (accountId: string) =>
+    `wiznote_next_pinned_notes::${accountId || "offline-preview"}`;
+
+  const loadLocalPins = (accountId: string): Set<string> => {
     try {
-      const raw = window.localStorage.getItem("wiznote_next_pinned_notes");
+      const raw = window.localStorage.getItem(pinnedStorageKey(accountId));
       return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
     } catch {
       return new Set();
     }
-  });
+  };
+
+  const [pinnedKeys, setPinnedKeys] = useState<Set<string>>(() =>
+    loadLocalPins("offline-preview")
+  );
   const [titleDraft, setTitleDraft] = useState<string>("");
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -566,7 +573,26 @@ export function App() {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
+  const clearAccountTransientState = (nextAccountId: string) => {
+    setOpenTabs([]);
+    setSearchQuery("");
+    setFtsHitIds(null);
+    setPendingOpsCount(0);
+    setPendingOpsList([]);
+    setAuthExpired(false);
+    setShowLegacySource(false);
+    setPinnedKeys(loadLocalPins(nextAccountId));
+    setResolvedResUrls((prev) => {
+      Object.values(prev).forEach((u) => {
+        if (u.startsWith("blob:")) URL.revokeObjectURL(u);
+      });
+      return {};
+    });
+    fetchingResRef.current.clear();
+  };
+
   const bootstrapConnectedSession = async (nextSession: SessionInfo) => {
+    clearAccountTransientState(nextSession.accountId);
     setSession(nextSession);
     setShowLogin(false);
     setIsSyncing(true);
@@ -583,6 +609,8 @@ export function App() {
         setFolders((prev) => prev.filter((f) => f.kb_id === firstKb));
         setTags((prev) => prev.filter((t) => t.kb_id === firstKb));
         setNotes(loadedNotes);
+        const ops = await listPendingOps().catch(() => []);
+        setPendingOpsCount(ops.length);
         if (loadedNotes.length > 0) {
           const firstNoteId = loadedNotes[0].note_id;
           setActiveNoteId(firstNoteId);
@@ -597,19 +625,29 @@ export function App() {
               }
             })
             .catch(() => {});
+        } else {
+          setActiveNoteId("");
         }
         setShowWelcome(loadedNotes.length === 0);
+        const baseMsg = report
+          ? `已登录并同步：${loadedNotes.length} 篇笔记`
+          : "已登录";
         setSyncMessage(
-          report
-            ? `已登录并同步：${loadedNotes.length} 篇笔记`
-            : "已登录"
+          nextSession.persistenceWarning
+            ? `${baseMsg}（注意：${nextSession.persistenceWarning}）`
+            : baseMsg
         );
       } else {
         setKbs([]);
         setFolders([]);
         setTags([]);
         setNotes([]);
-        setSyncMessage("已登录，但未返回知识库");
+        setActiveNoteId("");
+        setSyncMessage(
+          nextSession.persistenceWarning
+            ? `已登录，但未返回知识库（注意：${nextSession.persistenceWarning}）`
+            : "已登录，但未返回知识库"
+        );
       }
     } catch (err) {
       const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "未知错误";
@@ -753,6 +791,7 @@ export function App() {
 
   const handleLogout = async () => {
     await logoutAccount();
+    clearAccountTransientState("offline-preview");
     setSession({
       accountId: "offline-preview",
       serverUrl: "离线演示模式",
@@ -823,7 +862,10 @@ export function App() {
       if (pinned) updated.add(key);
       else updated.delete(key);
       try {
-        window.localStorage.setItem("wiznote_next_pinned_notes", JSON.stringify(Array.from(updated)));
+        window.localStorage.setItem(
+          pinnedStorageKey(session.accountId),
+          JSON.stringify(Array.from(updated))
+        );
       } catch {
         // ignore storage errors
       }
@@ -854,16 +896,28 @@ export function App() {
 
   const handleResolveConflict = (action: "keep_local" | "keep_remote" | "keep_both") => {
     if (!activeNote?.conflict_of || !isConnected) return;
-    void resolveConflictRemote(activeNote.kb_id, activeNote.note_id, action)
+    const copyKbId = activeNote.kb_id;
+    const copyNoteId = activeNote.note_id;
+    void resolveConflictRemote(copyKbId, copyNoteId, action)
       .then(async (focused) => {
-        const loaded = await listNotes(activeNote.kb_id, true);
-        setNotes((prev) => [...prev.filter((n) => n.kb_id !== activeNote.kb_id), ...loaded]);
+        if (action === "keep_local" || action === "keep_remote") {
+          setOpenTabs((prev) =>
+            prev.filter((t) => !(t.kb_id === copyKbId && t.note_id === copyNoteId))
+          );
+        }
+        await flushPendingOps().catch(() => {});
+        const [loaded, ops] = await Promise.all([
+          listNotes(copyKbId, true),
+          listPendingOps().catch(() => []),
+        ]);
+        setPendingOpsCount(ops.length);
+        setNotes((prev) => [...prev.filter((n) => n.kb_id !== copyKbId), ...loaded]);
         if (focused) {
           setActiveNoteId(focused.note_id);
           setActiveKbId(focused.kb_id);
         }
         setSyncMessage(
-          action === "keep_local" ? "已保留本地版本" : action === "keep_remote" ? "已采用远端版本" : "两份笔记都保留"
+          action === "keep_local" ? "已保留本地版本并同步" : action === "keep_remote" ? "已采用远端版本" : "两份笔记都保留"
         );
       })
       .catch((err) => setSyncMessage(`处理冲突失败：${String(err)}`));
@@ -1328,12 +1382,35 @@ export function App() {
     const entries = hydrated.map((n) => {
       const cleanFolder = (n.folder_path || "/").replace(/^\/+|\/+$/g, "");
       const safeTitle = (n.title || n.note_id).replace(/[\\/:*?"<>|]/g, "_").trim() || n.note_id;
-      const ext = n.format === "md" ? (safeTitle.toLowerCase().endsWith(".md") ? "" : ".md") : (safeTitle.toLowerCase().endsWith(".html") ? "" : ".html");
-      let path = cleanFolder ? `${cleanFolder}/${safeTitle}${ext}` : `${safeTitle}${ext}`;
+      const lowerTitle = safeTitle.toLowerCase();
+      let base = safeTitle;
+      let ext = "";
+      if (n.format === "md") {
+        if (lowerTitle.endsWith(".md")) {
+          base = safeTitle.slice(0, -3);
+          ext = ".md";
+        } else {
+          ext = ".md";
+        }
+      } else if (lowerTitle.endsWith(".html")) {
+        base = safeTitle.slice(0, -5);
+        ext = ".html";
+      } else if (lowerTitle.endsWith(".htm")) {
+        base = safeTitle.slice(0, -4);
+        ext = ".htm";
+      } else {
+        ext = ".html";
+      }
+      const joinPath = (name: string) => (cleanFolder ? `${cleanFolder}/${name}` : name);
+      let path = joinPath(`${base}${ext}`);
       if (usedPaths.has(path)) {
-        path = cleanFolder
-          ? `${cleanFolder}/${safeTitle}-${n.note_id.slice(0, 6)}${ext}`
-          : `${safeTitle}-${n.note_id.slice(0, 6)}${ext}`;
+        const suffix = n.note_id.slice(0, 6) || "dup";
+        path = joinPath(`${base}-${suffix}${ext}`);
+        let seq = 2;
+        while (usedPaths.has(path)) {
+          path = joinPath(`${base}-${suffix}-${seq}${ext}`);
+          seq += 1;
+        }
       }
       usedPaths.add(path);
       const content = n.format === "md" ? extractWizMarkdownIfHtml(n.body) : n.body;

@@ -1,7 +1,12 @@
 use async_trait::async_trait;
 use reqwest::{Certificate, Client};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::{CertificateError, DigitallySignedStruct, Error as RustlsError, OtherError, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
@@ -11,6 +16,77 @@ use crate::models::{
     TagUpsert, UpsertResult,
 };
 use crate::sync::SyncAdapter;
+
+#[derive(Debug)]
+struct PinnedFingerprintVerifier {
+    expected_sha256: [u8; 32],
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedFingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let digest = Sha256::digest(end_entity.as_ref());
+        if digest.as_slice() == self.expected_sha256.as_slice() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let expected_hex: String = self
+                .expected_sha256
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            Err(RustlsError::InvalidCertificate(CertificateError::Other(
+                OtherError(Arc::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "TLS certificate SHA-256 fingerprint mismatch: got {actual_hex}, expected {expected_hex}"
+                    ),
+                ))),
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
 
 /// Phase 1 compatibility adapter for existing Docker `wizserver`.
 /// - Auth: `POST /as/user/login`
@@ -25,11 +101,61 @@ pub struct WizServerAdapter {
 impl WizServerAdapter {
     pub fn new(tls_ca_pem: Option<&str>) -> CoreResult<Self> {
         Ok(Self {
-            client: RwLock::new(Self::build_client(tls_ca_pem, false)?),
+            client: RwLock::new(Self::build_client(tls_ca_pem, false, None)?),
         })
     }
 
-    fn build_client(tls_ca_pem: Option<&str>, trust_self_signed: bool) -> CoreResult<Client> {
+    pub fn parse_sha256_fingerprint(raw: &str) -> CoreResult<[u8; 32]> {
+        let trimmed = raw.trim();
+        let without_prefix = trimmed
+            .strip_prefix("sha256:")
+            .or_else(|| trimmed.strip_prefix("SHA256:"))
+            .or_else(|| trimmed.strip_prefix("sha-256:"))
+            .or_else(|| trimmed.strip_prefix("SHA-256:"))
+            .unwrap_or(trimmed);
+        let hex: String = without_prefix
+            .chars()
+            .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t' | '\r' | '\n'))
+            .collect();
+        if hex.len() != 64 {
+            return Err(CoreError::Auth(format!(
+                "invalid TLS SHA-256 fingerprint length (expected 64 hex chars, got {})",
+                hex.len()
+            )));
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
+                CoreError::Auth("invalid hex character in TLS SHA-256 fingerprint".to_string())
+            })?;
+        }
+        Ok(out)
+    }
+
+    fn build_client(
+        tls_ca_pem: Option<&str>,
+        trust_self_signed: bool,
+        tls_allow_fingerprint: Option<&str>,
+    ) -> CoreResult<Client> {
+        let fp = tls_allow_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(raw_fp) = fp {
+            let expected_sha256 = Self::parse_sha256_fingerprint(raw_fp)?;
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let verifier = Arc::new(PinnedFingerprintVerifier {
+                expected_sha256,
+                provider: Arc::clone(&provider),
+            });
+            let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| CoreError::Auth(format!("TLS config error: {e}")))?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            return Ok(Client::builder().use_preconfigured_tls(tls_config).build()?);
+        }
         let mut builder = Client::builder().use_rustls_tls();
         if let Some(pem) = tls_ca_pem {
             let cert = Certificate::from_pem(pem.as_bytes())?;
@@ -46,8 +172,20 @@ impl WizServerAdapter {
     }
 
     pub fn configure_tls(&self, tls_ca_pem: Option<&str>, trust_self_signed: bool) -> CoreResult<()> {
+        self.configure_tls_with_fingerprint(tls_ca_pem, trust_self_signed, None)
+    }
+
+    pub fn configure_tls_with_fingerprint(
+        &self,
+        tls_ca_pem: Option<&str>,
+        trust_self_signed: bool,
+        tls_allow_fingerprint: Option<&str>,
+    ) -> CoreResult<()> {
         let ca_pem = tls_ca_pem.map(str::trim).filter(|s| !s.is_empty());
-        let client = Self::build_client(ca_pem, trust_self_signed)?;
+        let fp = tls_allow_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let client = Self::build_client(ca_pem, trust_self_signed, fp)?;
         *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
         Ok(())
     }
@@ -388,8 +526,13 @@ impl SyncAdapter for WizServerAdapter {
     async fn login(&self, req: LoginRequest) -> CoreResult<Session> {
         let base = Self::normalize_base(&req.server_url);
         let ca_pem = req.tls_ca_pem.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let custom_client = if ca_pem.is_some() || req.trust_self_signed {
-            Some(Self::build_client(ca_pem, req.trust_self_signed)?)
+        let fp = req
+            .tls_allow_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let custom_client = if ca_pem.is_some() || req.trust_self_signed || fp.is_some() {
+            Some(Self::build_client(ca_pem, req.trust_self_signed, fp)?)
         } else {
             None
         };
@@ -899,16 +1042,39 @@ impl SyncAdapter for WizServerAdapter {
             "{kb_base}/ks/note/download/{}/{note_id}?downloadInfo=1&downloadData=1",
             kb.kb_id
         );
-        let resp: serde_json::Value = self
+        let http_resp = self
             .current_client()
             .get(&url)
             .header("X-Wiz-Token", &session.token)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
-        Self::ensure_wiz_ok(&resp, "fetch_note failed")?;
+        if http_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(CoreError::NotFound(format!("note {}/{note_id}", kb.kb_id)));
+        }
+        let resp: serde_json::Value = http_resp.error_for_status()?.json().await?;
+        let ret_code = resp.get("returnCode").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if ret_code != 200 {
+            let extern_code = resp
+                .get("externCode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let raw_msg = resp
+                .get("returnMessage")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if ret_code == 404
+                || ret_code == 3001
+                || extern_code.contains("notexist")
+                || extern_code.contains("notfound")
+                || raw_msg.contains("not found")
+                || raw_msg.contains("does not exist")
+            {
+                return Err(CoreError::NotFound(format!("note {}/{note_id}", kb.kb_id)));
+            }
+            Self::ensure_wiz_ok(&resp, "fetch_note failed")?;
+        }
         let info = resp
             .get("info")
             .or_else(|| resp.get("result").and_then(|v| v.get("info")))
@@ -944,6 +1110,12 @@ impl SyncAdapter for WizServerAdapter {
                     .collect()
             })
             .unwrap_or_default();
+        let remote_version = info
+            .get("version")
+            .or_else(|| info.get("dataVersion"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0) as u64;
         Ok(RemoteNoteBody {
             kb_id: kb.kb_id.clone(),
             note_id: note_id.to_string(),
@@ -953,7 +1125,7 @@ impl SyncAdapter for WizServerAdapter {
             ),
             format,
             body,
-            remote_version: info.get("version").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
+            remote_version,
             tag_ids,
             updated_at: info.get("modified").and_then(|v| v.as_i64()).unwrap_or(0),
         })
@@ -1000,16 +1172,22 @@ impl SyncAdapter for WizServerAdapter {
 
         let (resp, doc_id) = if base_version.is_some() {
             let url = format!("{kb_base}/ks/note/save/{}/{}", kb.kb_id, note.note_id);
-            let r: serde_json::Value = self
+            let http_resp = self
                 .current_client()
                 .put(&url)
                 .header("X-Wiz-Token", &session.token)
                 .json(&payload)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            if http_resp.status() == reqwest::StatusCode::CONFLICT {
+                let remote_snapshot = self.fetch_note(session, kb, &note.note_id).await?;
+                return Ok(UpsertResult::Conflict { remote_snapshot });
+            }
+            let r: serde_json::Value = http_resp.error_for_status()?.json().await?;
+            if r.get("returnCode").and_then(|v| v.as_i64()) == Some(409) {
+                let remote_snapshot = self.fetch_note(session, kb, &note.note_id).await?;
+                return Ok(UpsertResult::Conflict { remote_snapshot });
+            }
             (r, note.note_id.clone())
         } else {
             let url = format!("{kb_base}/ks/note/create/{}", kb.kb_id);
@@ -1034,7 +1212,11 @@ impl SyncAdapter for WizServerAdapter {
         Self::ensure_wiz_ok(&resp, "upsert_note failed")?;
         let remote_version = resp
             .get("result")
-            .and_then(|v| v.get("version"))
+            .and_then(|v| {
+                v.get("version")
+                    .or_else(|| v.get("info").and_then(|i| i.get("version")))
+                    .or_else(|| v.get("dataVersion"))
+            })
             .and_then(|v| v.as_i64())
             .unwrap_or(base_version.unwrap_or(0) as i64 + 1)
             .max(1) as u64;
