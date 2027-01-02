@@ -21,7 +21,9 @@ import {
   fetchNote,
   fetchRevision,
   flushPendingOps,
+  clearResourceCache,
   getAppVersion,
+  getResourceCacheStats,
   getSavedSession,
   isTauriEnv,
   listFolders,
@@ -48,6 +50,7 @@ import {
   type LoginPayload,
   type NoteItem,
   type PendingOpRecord,
+  type ResourceCacheStats,
   type RevisionMeta,
   type SessionInfo,
   type ShareLinkInfo,
@@ -265,6 +268,7 @@ export function App() {
   const [shareError, setShareError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<AppVersionInfo | null>(null);
   const [showVersionModal, setShowVersionModal] = useState(false);
+  const [resourceCacheStats, setResourceCacheStats] = useState<ResourceCacheStats>({ file_count: 0, total_bytes: 0 });
   const [syncMessage, setSyncMessage] = useState<string>("");
   const [ftsHitIds, setFtsHitIds] = useState<Set<string> | null>(null);
   const saveTimersRef = useRef<Map<string, { timer: number; flush: () => Promise<void> }>>(new Map());
@@ -540,6 +544,19 @@ export function App() {
       window.clearTimeout(timer);
     };
   }, [isConnected, activeKbId, searchQuery, filter.kind]);
+
+  useEffect(() => {
+    if (!showVersionModal || !isTauriEnv()) return;
+    void getResourceCacheStats()
+      .then((st) => setResourceCacheStats(st))
+      .catch(() => {});
+  }, [showVersionModal]);
+
+  const formatCacheBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
 
   const bootstrapConnectedSession = async (nextSession: SessionInfo) => {
     setSession(nextSession);
@@ -2284,8 +2301,29 @@ export function App() {
               <div><strong>构建目标：</strong><code>{appVersion?.buildTarget ?? "unknown"}</code></div>
               <div><strong>运行环境：</strong>{isTauriEnv() ? "Tauri 2 桌面端" : "浏览器预览"}</div>
               <div><strong>当前账号：</strong>{session.userId}（{session.serverUrl}）</div>
+              <div><strong>离线资源缓存：</strong>{resourceCacheStats.file_count} 个文件（{formatCacheBytes(resourceCacheStats.total_bytes)}）</div>
             </div>
-            <div className="modal-actions" style={{ marginTop: 14 }}>
+            <div className="modal-actions" style={{ marginTop: 14, display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              {isTauriEnv() && (
+                <button
+                  type="button"
+                  className="btn-account"
+                  onClick={() => {
+                    void clearResourceCache()
+                      .then(() => {
+                        Object.values(resolvedResUrls).forEach((u) => {
+                          if (u.startsWith("blob:")) URL.revokeObjectURL(u);
+                        });
+                        setResourceCacheStats({ file_count: 0, total_bytes: 0 });
+                        setResolvedResUrls({});
+                        setSyncMessage("已清理离线图片/资源缓存");
+                      })
+                      .catch((err) => setSyncMessage(`清理缓存失败：${String(err)}`));
+                  }}
+                >
+                  清理资源缓存
+                </button>
+              )}
               <button
                 type="button"
                 className="btn-primary"

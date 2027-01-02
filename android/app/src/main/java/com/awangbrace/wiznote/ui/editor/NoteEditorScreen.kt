@@ -194,6 +194,7 @@ fun NoteEditorScreen(
     var showAttachmentsSheet by remember { mutableStateOf(false) }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showShareLinkDialog by remember { mutableStateOf(false) }
+    var showBacklinksSheet by remember { mutableStateOf(false) }
     var sharePasswordInput by remember { mutableStateOf("") }
     var shareExpireDaysInput by remember { mutableStateOf("") }
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
@@ -433,6 +434,15 @@ fun NoteEditorScreen(
                                     sharePasswordInput = ""
                                     shareExpireDaysInput = ""
                                     showShareLinkDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Toc, null) },
+                                text = { Text("反向链接 (双链)") },
+                                onClick = {
+                                    showMoreMenu = false
+                                    viewModel.loadActiveNoteBacklinks()
+                                    showBacklinksSheet = true
                                 }
                             )
                             DropdownMenuItem(
@@ -1096,6 +1106,62 @@ fun NoteEditorScreen(
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text("版本 #${item.version}", fontWeight = FontWeight.SemiBold)
                                     Text("时间：$timeStr" + if (!item.editor.isNullOrBlank()) " · ${item.editor}" else "", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showBacklinksSheet) {
+        ModalBottomSheet(onDismissRequest = { showBacklinksSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "反向链接 (${uiState.activeBacklinks.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                if (uiState.activeBacklinks.isEmpty()) {
+                    Text(
+                        "暂无其他笔记通过 [[${title.removeSuffix(".md")}]] 引用当前笔记。",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 24.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 24.dp)
+                    ) {
+                        items(uiState.activeBacklinks, key = { it.docGuid }) { linked ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        showBacklinksSheet = false
+                                        viewModel.openNote(linked)
+                                    }
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        linked.title.ifBlank { "无标题" },
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        linked.category,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         }

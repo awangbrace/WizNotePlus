@@ -198,6 +198,8 @@ fun HomeScreen(
     var transferTargetFolder by remember { mutableStateOf<FolderTreeNode?>(null) }
     var moveTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
     var deleteTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
+    var showTrashDialog by remember { mutableStateOf(false) }
+    var showPendingOpsDialog by remember { mutableStateOf(false) }
 
     val expandedFolders = remember { mutableStateMapOf<String, Boolean>() }
     val folderTree = remember(folders) { buildFolderTree(folders) }
@@ -400,6 +402,32 @@ fun HomeScreen(
                 }
 
                 HorizontalDivider()
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Default.Delete, null) },
+                    label = { Text("回收站") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.loadTrashedNotes()
+                        showTrashDialog = true
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                )
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Default.CloudUpload, null) },
+                    label = { Text("待同步队列") },
+                    badge = run {
+                        val badgeCount = maxOf(pendingUploadCount, uiState.pendingOps.size)
+                        if (badgeCount > 0) ({ Text(badgeCount.toString()) }) else null
+                    },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.loadPendingOps()
+                        showPendingOpsDialog = true
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                )
                 if (!uiState.activeGroupReadOnly) NavigationDrawerItem(
                     icon = { Icon(Icons.Default.CreateNewFolder, null) },
                     label = { Text("新建文件夹") },
@@ -522,7 +550,10 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.tertiaryContainer,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { viewModel.syncAll(full = false) }
+                            .clickable {
+                                viewModel.loadPendingOps()
+                                showPendingOpsDialog = true
+                            }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -744,6 +775,157 @@ fun HomeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteTargetNote = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showTrashDialog) {
+        AlertDialog(
+            onDismissRequest = { showTrashDialog = false },
+            title = { Text("回收站 (${uiState.trashedNotes.size})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (uiState.isTrashLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (uiState.trashedNotes.isEmpty() && !uiState.isTrashLoading) {
+                        Text(
+                            "回收站为空",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.height(300.dp)
+                        ) {
+                            items(uiState.trashedNotes, key = { "${it.kbId}:${it.noteId}" }) { item ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(
+                                            item.title.ifBlank { "无标题" },
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            item.folderPath,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TextButton(
+                                                enabled = !uiState.isTrashLoading && !uiState.activeGroupReadOnly,
+                                                onClick = { viewModel.restoreTrashedNote(item.kbId, item.noteId) }
+                                            ) {
+                                                Text("恢复")
+                                            }
+                                            TextButton(
+                                                enabled = !uiState.isTrashLoading && !uiState.activeGroupReadOnly,
+                                                onClick = { viewModel.purgeTrashedNote(item.kbId, item.noteId) }
+                                            ) {
+                                                Text("彻底删除", color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.loadTrashedNotes() }) { Text("刷新") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTrashDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showPendingOpsDialog) {
+        AlertDialog(
+            onDismissRequest = { showPendingOpsDialog = false },
+            title = { Text("待同步队列 (${uiState.pendingOps.size})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (uiState.isPendingOpsLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (uiState.pendingOps.isEmpty() && !uiState.isPendingOpsLoading) {
+                        Text(
+                            "当前没有待同步任务，所有修改已与服务器同步。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.height(300.dp)
+                        ) {
+                            items(uiState.pendingOps, key = { it.opId }) { op ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(
+                                            "${op.opType} · ${op.entityType}",
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        Text(
+                                            "对象：${op.entityId} · 重试次数：${op.retryCount}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        op.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                                            Text(
+                                                "最近错误：$err",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.error,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TextButton(
+                                                enabled = !uiState.isPendingOpsLoading,
+                                                onClick = { viewModel.retryPendingOp(op.opId) }
+                                            ) {
+                                                Text("重试")
+                                            }
+                                            TextButton(
+                                                enabled = !uiState.isPendingOpsLoading,
+                                                onClick = { viewModel.discardPendingOp(op.opId) }
+                                            ) {
+                                                Text("丢弃", color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !uiState.isPendingOpsLoading,
+                    onClick = { viewModel.flushAllPendingOps() }
+                ) {
+                    Text("立即全部同步")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPendingOpsDialog = false }) { Text("关闭") }
             }
         )
     }

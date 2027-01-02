@@ -1,11 +1,12 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::CoreResult;
 use crate::models::{
-    Folder, KbKind, NoteFormat, NoteRecord, NoteSummary, PendingOpRecord, RemoteKb, SearchHit, Tag,
+    Folder, KbKind, NoteFormat, NoteRecord, NoteSummary, PendingOpRecord, RemoteKb,
+    ResourceCacheStats, SearchHit, Tag,
 };
 
 pub const SCHEMA_SQL: &str = include_str!("../sql/schema.sql");
@@ -50,6 +51,7 @@ fn str_to_format(s: &str) -> NoteFormat {
 
 pub struct LocalStore {
     conn: Connection,
+    cache_dir: Option<PathBuf>,
 }
 
 impl LocalStore {
@@ -68,17 +70,159 @@ impl LocalStore {
     }
 
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
-        let conn = Connection::open(path)?;
+        let db_path = path.as_ref();
+        let conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_migrations(&conn)?;
-        Ok(Self { conn })
+        let cache_dir = db_path
+            .parent()
+            .map(|p| p.join("resource_cache"))
+            .or_else(|| Some(PathBuf::from("resource_cache")));
+        Ok(Self { conn, cache_dir })
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
         Self::ensure_migrations(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            cache_dir: None,
+        })
+    }
+
+    pub fn open_in_memory_with_cache_dir(dir: impl AsRef<Path>) -> CoreResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Self::ensure_migrations(&conn)?;
+        Ok(Self {
+            conn,
+            cache_dir: Some(dir.as_ref().to_path_buf()),
+        })
+    }
+
+    fn resource_blob_path(&self, sha256: &str) -> Option<PathBuf> {
+        let dir = self.cache_dir.as_ref()?;
+        if sha256.len() < 4 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(dir.join(&sha256[..2]).join(format!("{sha256}.bin")))
+    }
+
+    pub fn read_cached_resource(
+        &self,
+        kb_id: &str,
+        note_id: &str,
+        name: &str,
+    ) -> CoreResult<Option<Vec<u8>>> {
+        let row: Option<(Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT local_path, sha256 FROM resources WHERE kb_id = ?1 AND note_id = ?2 AND name = ?3",
+                params![kb_id, note_id, name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((local_path, sha256)) = row else {
+            return Ok(None);
+        };
+        if let Some(lp) = local_path {
+            if let Ok(bytes) = std::fs::read(&lp) {
+                return Ok(Some(bytes));
+            }
+        }
+        if let Some(blob) = self.resource_blob_path(&sha256) {
+            if let Ok(bytes) = std::fs::read(&blob) {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn put_cached_resource(
+        &self,
+        kb_id: &str,
+        note_id: &str,
+        name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> CoreResult<Option<String>> {
+        let sha256 = sha256_hex_bytes(bytes);
+        let Some(blob) = self.resource_blob_path(&sha256) else {
+            return Ok(None);
+        };
+        if let Some(parent) = blob.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if !blob.exists() {
+            let tmp = blob.with_extension("tmp");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, &blob)?;
+        }
+        let path_str = blob.to_string_lossy().to_string();
+        let _ = self.conn.execute(
+            "INSERT INTO resources (kb_id, note_id, name, local_path, mime_type, sha256, size, sync_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'synced')
+             ON CONFLICT(kb_id, note_id, name) DO UPDATE SET
+               local_path = excluded.local_path,
+               mime_type = excluded.mime_type,
+               sha256 = excluded.sha256,
+               size = excluded.size,
+               sync_state = 'synced'",
+            params![
+                kb_id,
+                note_id,
+                name,
+                path_str,
+                mime_type,
+                sha256,
+                bytes.len() as i64
+            ],
+        );
+        Ok(Some(path_str))
+    }
+
+    pub fn resource_cache_stats(&self) -> CoreResult<ResourceCacheStats> {
+        let Some(dir) = self.cache_dir.as_ref() else {
+            return Ok(ResourceCacheStats::default());
+        };
+        if !dir.exists() {
+            return Ok(ResourceCacheStats::default());
+        }
+        let mut stats = ResourceCacheStats::default();
+        if let Ok(shards) = std::fs::read_dir(dir) {
+            for shard in shards.flatten() {
+                let p = shard.path();
+                if p.is_dir() {
+                    if let Ok(files) = std::fs::read_dir(&p) {
+                        for entry in files.flatten() {
+                            if entry.path().extension().and_then(|e| e.to_str()) == Some("bin") {
+                                if let Ok(meta) = entry.metadata() {
+                                    if meta.is_file() {
+                                        stats.file_count += 1;
+                                        stats.total_bytes += meta.len();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn clear_resource_cache(&self) -> CoreResult<()> {
+        if let Some(dir) = self.cache_dir.as_ref() {
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        self.conn.execute(
+            "UPDATE resources SET local_path = NULL, sync_state = 'remote_only'",
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_kb(&self, account_id: &str, kb: &RemoteKb) -> CoreResult<()> {

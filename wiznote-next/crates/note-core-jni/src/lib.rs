@@ -515,6 +515,14 @@ pub async fn dispatch_async(
                 .map_err(|e| e.to_string())?;
             to_val(serde_json::to_value(info))
         }
+        "resource_cache_stats" => {
+            let stats = inst.facade.resource_cache_stats().map_err(|e| e.to_string())?;
+            to_val(serde_json::to_value(stats))
+        }
+        "clear_resource_cache" => {
+            inst.facade.clear_resource_cache().map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
         "revoke_share_link" => {
             let p: RevokeShareLinkParams = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             inst.facade

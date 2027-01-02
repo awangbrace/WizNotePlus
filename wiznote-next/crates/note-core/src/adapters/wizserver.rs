@@ -1280,8 +1280,8 @@ impl SyncAdapter for WizServerAdapter {
         let kb_base = Self::normalize_base(&kb.server_url);
         let server_base = session.server_url.trim_end_matches('/');
         let fallback_web_url = format!(
-            "{server_base}/wapp/pages/view/share/create?kbGuid={}&docGuid={}&token={}",
-            kb.kb_id, note_id, session.token
+            "{server_base}/wapp/pages/view/share/create?kbGuid={}&docGuid={}",
+            kb.kb_id, note_id
         );
         let url = format!("{kb_base}/ks/share/create/{}/{}", kb.kb_id, note_id);
         let mut payload = serde_json::Map::new();
@@ -1332,7 +1332,10 @@ impl SyncAdapter for WizServerAdapter {
                     .as_ref()
                     .map(|sid| format!("{server_base}/wapp/pages/view/share/s/{sid}"))
             })
-            .unwrap_or_else(|| fallback_web_url.clone());
+            .ok_or_else(|| CoreError::Server {
+                code: 500,
+                message: "create_share_link: server response missing shareLink/shareId".to_string(),
+            })?;
 
         Ok(ShareLinkInfo {
             kb_id: kb.kb_id.clone(),

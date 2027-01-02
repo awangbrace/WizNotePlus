@@ -123,6 +123,11 @@ export interface ShareLinkInfo {
   fallback_web_url?: string | null;
 }
 
+export interface ResourceCacheStats {
+  file_count: number;
+  total_bytes: number;
+}
+
 export interface RemoteResource {
   kb_id: string;
   note_id: string;
@@ -473,4 +478,16 @@ export async function revokeShareLink(
     noteId,
     shareId: shareId?.trim() ? shareId.trim() : null,
   });
+}
+
+export async function getResourceCacheStats(): Promise<ResourceCacheStats> {
+  if (!isTauriEnv()) return { file_count: 0, total_bytes: 0 };
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ResourceCacheStats>("resource_cache_stats");
+}
+
+export async function clearResourceCache(): Promise<void> {
+  if (!isTauriEnv()) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("clear_resource_cache");
 }

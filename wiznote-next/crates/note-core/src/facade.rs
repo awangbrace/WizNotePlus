@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::db::{sha256_hex, sha256_hex_bytes, LocalStore};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
+    ResourceCacheStats,
     FlushReport, Folder, LocalNoteUpload, LoginRequest, NoteFormat, NoteRecord, PendingOpRecord,
     RemoteKb, RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta, SaveNoteInput,
     SearchHit, ServerCapabilities, Session, ShareLinkInfo, SyncReport, Tag, TagUpsert, UpsertResult,
@@ -498,7 +499,11 @@ impl NoteCoreFacade {
                 .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
         };
         let sha256 = sha256_hex_bytes(&bytes);
-        self.adapter
+        let orig_name = name.clone();
+        let mime_for_cache = mime_type.clone();
+        let bytes_for_cache = bytes.clone();
+        let uploaded = self
+            .adapter
             .upload_resource(
                 &session,
                 &kb,
@@ -510,7 +515,27 @@ impl NoteCoreFacade {
                     sha256,
                 },
             )
-            .await
+            .await?;
+        {
+            let store = self.store.lock().expect("store lock poisoned");
+            let _ = store.put_cached_resource(
+                kb_id,
+                note_id,
+                &uploaded.name,
+                &mime_for_cache,
+                &bytes_for_cache,
+            );
+            if uploaded.name != orig_name {
+                let _ = store.put_cached_resource(
+                    kb_id,
+                    note_id,
+                    &orig_name,
+                    &mime_for_cache,
+                    &bytes_for_cache,
+                );
+            }
+        }
+        Ok(uploaded)
     }
 
     pub async fn download_resource(
@@ -519,6 +544,12 @@ impl NoteCoreFacade {
         note_id: &str,
         name: &str,
     ) -> CoreResult<Vec<u8>> {
+        {
+            let store = self.store.lock().expect("store lock poisoned");
+            if let Some(cached) = store.read_cached_resource(kb_id, note_id, name)? {
+                return Ok(cached);
+            }
+        }
         let session = self
             .current_session()
             .ok_or_else(|| CoreError::Auth("not logged in".to_string()))?;
@@ -528,7 +559,31 @@ impl NoteCoreFacade {
                 .get_kb(kb_id)?
                 .ok_or_else(|| CoreError::NotFound(format!("kb {kb_id}")))?
         };
-        self.adapter.download_resource(&session, &kb, note_id, name).await
+        let bytes = self
+            .adapter
+            .download_resource(&session, &kb, note_id, name)
+            .await?;
+        {
+            let store = self.store.lock().expect("store lock poisoned");
+            let _ = store.put_cached_resource(
+                kb_id,
+                note_id,
+                name,
+                "application/octet-stream",
+                &bytes,
+            );
+        }
+        Ok(bytes)
+    }
+
+    pub fn resource_cache_stats(&self) -> CoreResult<ResourceCacheStats> {
+        let store = self.store.lock().expect("store lock poisoned");
+        store.resource_cache_stats()
+    }
+
+    pub fn clear_resource_cache(&self) -> CoreResult<()> {
+        let store = self.store.lock().expect("store lock poisoned");
+        store.clear_resource_cache()
     }
 
     /// Saves a Markdown note locally first (atomic metadata + body + FTS5) and

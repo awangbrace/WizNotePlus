@@ -416,6 +416,16 @@ async fn sync_kb(state: State<'_, AppState>, kb_id: String) -> Result<SyncReport
 }
 
 #[tauri::command]
+fn resource_cache_stats(state: State<'_, AppState>) -> Result<ResourceCacheStats, String> {
+    state.core.resource_cache_stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_resource_cache(state: State<'_, AppState>) -> Result<(), String> {
+    state.core.clear_resource_cache().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn create_share_link(
     state: State<'_, AppState>,
     kb_id: String,

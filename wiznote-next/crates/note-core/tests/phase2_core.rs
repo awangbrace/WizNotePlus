@@ -147,11 +147,17 @@ impl SyncAdapter for MockAdapter {
     async fn restore_note(&self, _s: &Session, _kb: &RemoteKb, _id: &str) -> CoreResult<()> {
         Ok(())
     }
-    async fn upload_resource(&self, _s: &Session, _kb: &RemoteKb, _id: &str, _r: ResourceUpload) -> CoreResult<RemoteResource> {
-        Err(CoreError::Unimplemented("mock"))
+    async fn upload_resource(&self, _s: &Session, kb: &RemoteKb, id: &str, r: ResourceUpload) -> CoreResult<RemoteResource> {
+        Ok(RemoteResource {
+            kb_id: kb.kb_id.clone(),
+            note_id: id.to_string(),
+            name: r.name,
+            sha256: r.sha256,
+            size: r.bytes.len() as u64,
+        })
     }
     async fn download_resource(&self, _s: &Session, _kb: &RemoteKb, _id: &str, _n: &str) -> CoreResult<Vec<u8>> {
-        Err(CoreError::Unimplemented("mock"))
+        Ok(vec![1, 2, 3, 4])
     }
     async fn list_revisions(&self, _s: &Session, _kb: &RemoteKb, _id: &str) -> CoreResult<Vec<RevisionMeta>> {
         Ok(vec![])
@@ -783,4 +789,68 @@ async fn share_link_create_and_revoke_roundtrip() {
         .revoke_share_link("kb-personal", "doc-42", info.share_id.as_deref())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn resource_disk_cache_serves_offline_after_download_and_deduplicates() {
+    let cache_dir = std::env::temp_dir().join(format!(
+        "wiznote_res_cache_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = LocalStore::open_in_memory_with_cache_dir(&cache_dir).unwrap();
+    let adapter = Arc::new(MockAdapter::default());
+    let facade = NoteCoreFacade::new(store, adapter);
+    facade.restore_session(Session {
+        account_id: "https://example.invalid:alice".to_string(),
+        user_id: "alice".to_string(),
+        server_url: "https://example.invalid".to_string(),
+        personal_kb_id: "kb-personal".to_string(),
+        personal_kb_server: "https://example.invalid".to_string(),
+        token: "tok-cache".to_string(),
+    });
+    let note = facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: None,
+            folder_path: "/".to_string(),
+            title: "ImgTest.md".to_string(),
+            body: "![](index_files/pic.png)".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+
+    // 1. Upload writes through to disk cache immediately
+    let payload = vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4];
+    facade
+        .upload_resource(
+            "kb-personal",
+            &note.note_id,
+            "pic.png".to_string(),
+            "image/png".to_string(),
+            payload.clone(),
+        )
+        .await
+        .unwrap();
+
+    // 2. Even after logout (offline / unauthenticated), download_resource serves from local disk cache
+    facade.logout();
+    let cached = facade
+        .download_resource("kb-personal", &note.note_id, "pic.png")
+        .await
+        .unwrap();
+    assert_eq!(cached, payload);
+
+    // 3. Stats reflect deduplicated blob on disk, and clear removes it
+    let stats = facade.resource_cache_stats().unwrap();
+    assert_eq!(stats.file_count, 1);
+    assert_eq!(stats.total_bytes, payload.len() as u64);
+
+    facade.clear_resource_cache().unwrap();
+    let after = facade.resource_cache_stats().unwrap();
+    assert_eq!(after.file_count, 0);
+    assert_eq!(after.total_bytes, 0);
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }

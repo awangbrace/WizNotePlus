@@ -396,6 +396,11 @@ object NativeNoteCore {
         )
     )
 
+    suspend fun resourceCacheStats(): NativeResourceCacheStats =
+        call("resource_cache_stats", null, NativeResourceCacheStats::class.java)
+
+    suspend fun clearResourceCache() = callVoid("clear_resource_cache")
+
     suspend fun downloadResource(kbId: String, noteId: String, name: String): ByteArray {
         val resp: Map<String, String> = call(
             "download_resource",

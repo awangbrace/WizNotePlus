@@ -23,6 +23,9 @@ import com.awangbrace.wiznote.data.local.NoteEntity
 import com.awangbrace.wiznote.data.local.SessionStore
 import com.awangbrace.wiznote.data.local.WizDao
 import com.awangbrace.wiznote.data.nativecore.NativeCoreRepositoryAdapter
+import com.awangbrace.wiznote.data.nativecore.NativeNoteRecord
+import com.awangbrace.wiznote.data.nativecore.NativePendingOp
+import com.awangbrace.wiznote.data.nativecore.NativeResourceCacheStats
 import com.awangbrace.wiznote.data.nativecore.NativeShareLinkInfo
 import com.awangbrace.wiznote.domain.ClippedArticle
 import com.awangbrace.wiznote.domain.WebArticleClipper
@@ -1101,8 +1104,7 @@ class WizRepository(
             return@withContext nativeAdapter.createShareLink(docGuid, kbGuid, password, expireDays)
         }
         val base = sessionStore.serverUrl.trim().trimEnd('/')
-        val token = sessionStore.token.orEmpty()
-        val webUrl = "$base/wapp/pages/view/share/create?kbGuid=$kbGuid&docGuid=$docGuid&token=$token"
+        val webUrl = "$base/wapp/pages/view/share/create?kbGuid=$kbGuid&docGuid=$docGuid"
         NativeShareLinkInfo(
             kbId = kbGuid,
             noteId = docGuid,
@@ -1128,6 +1130,44 @@ class WizRepository(
         }
     }
 
+    suspend fun listTrashedNotes(targetKbGuid: String? = null): List<NativeNoteRecord> = withContext(Dispatchers.IO) {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (!nativeAdapter.isAvailable) return@withContext emptyList()
+        nativeAdapter.listTrashedNotes(kbGuid)
+    }
+
+    suspend fun restoreTrashedNote(docGuid: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (!nativeAdapter.isAvailable) {
+            throw IllegalStateException("回收站恢复需要共享内核（libnote_core_jni）")
+        }
+        nativeAdapter.restoreNote(docGuid, kbGuid)
+    }
+
+    suspend fun purgeTrashedNote(docGuid: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (!nativeAdapter.isAvailable) {
+            dao.deleteNote(docGuid)
+            return@withContext
+        }
+        nativeAdapter.purgeNote(docGuid, kbGuid)
+    }
+
+    suspend fun listPendingOps(targetKbGuid: String? = null): List<NativePendingOp> = withContext(Dispatchers.IO) {
+        if (!nativeAdapter.isAvailable) return@withContext emptyList()
+        nativeAdapter.listPendingOps(targetKbGuid?.takeIf { it.isNotBlank() })
+    }
+
+    suspend fun retryPendingOp(opId: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        if (!nativeAdapter.isAvailable) return@withContext
+        nativeAdapter.retryPendingOp(opId, effectiveKbGuid(targetKbGuid))
+    }
+
+    suspend fun discardPendingOp(opId: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        if (!nativeAdapter.isAvailable) return@withContext
+        nativeAdapter.discardPendingOp(opId, effectiveKbGuid(targetKbGuid))
+    }
+
     suspend fun fetchImageBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {
         runCatching {
             val req = Request.Builder().url(url).get().build()
@@ -1146,6 +1186,17 @@ class WizRepository(
         dao.clearFolders()
         dao.clearTags()
         dao.clearGroups()
+    }
+
+    suspend fun getResourceCacheStats(): NativeResourceCacheStats = withContext(Dispatchers.IO) {
+        if (!nativeAdapter.isAvailable) return@withContext NativeResourceCacheStats()
+        runCatching { nativeAdapter.resourceCacheStats() }.getOrDefault(NativeResourceCacheStats())
+    }
+
+    suspend fun clearResourceCache() = withContext(Dispatchers.IO) {
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.clearResourceCache()
+        }
     }
 
     suspend fun getCachedNoteCount(): Int = withContext(Dispatchers.IO) {

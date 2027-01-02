@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,8 @@ fun SettingsScreen(
     var trustSelfSigned by remember { mutableStateOf(viewModel.sessionStore.trustSelfSigned) }
     var forcePrivateServer by remember { mutableStateOf(viewModel.sessionStore.forcePrivateServerUrl) }
     var customCaPem by remember { mutableStateOf(viewModel.sessionStore.customCaPem.orEmpty()) }
+    LaunchedEffect(Unit) { viewModel.refreshResourceCacheStats() }
+
     var biometricEnabled by remember { mutableStateOf(viewModel.sessionStore.biometricLockEnabled) }
 
     val pemPicker = rememberLauncherForActivityResult(
@@ -228,6 +231,23 @@ fun SettingsScreen(
                 text = "本地离线缓存：已缓存 ${uiState.cachedNoteCount} 篇笔记",
                 style = MaterialTheme.typography.bodyMedium
             )
+
+            val cacheSizeText = when {
+                uiState.resourceCacheBytes < 1024L -> "${uiState.resourceCacheBytes} B"
+                uiState.resourceCacheBytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", uiState.resourceCacheBytes / 1024.0)
+                else -> String.format(java.util.Locale.US, "%.2f MB", uiState.resourceCacheBytes / (1024.0 * 1024.0))
+            }
+            Text(
+                text = "离线图片/资源缓存：${uiState.resourceCacheFileCount} 个文件（$cacheSizeText）",
+                style = MaterialTheme.typography.bodyMedium
+            )
+
+            OutlinedButton(
+                onClick = { viewModel.clearResourceCache() },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("清理图片/资源缓存")
+            }
 
             OutlinedButton(
                 onClick = { viewModel.clearLocalCache() },

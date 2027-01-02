@@ -148,4 +148,9 @@ data class NativeShareLinkInfo(
     @SerializedName("fallback_web_url") val fallbackWebUrl: String? = null
 )
 
+data class NativeResourceCacheStats(
+    @SerializedName("file_count") val fileCount: Long = 0L,
+    @SerializedName("total_bytes") val totalBytes: Long = 0L
+)
+
 class NativeCoreException(message: String) : RuntimeException(message)

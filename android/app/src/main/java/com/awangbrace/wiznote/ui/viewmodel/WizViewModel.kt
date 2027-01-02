@@ -21,6 +21,8 @@ import com.awangbrace.wiznote.data.local.SavedAccount
 import com.awangbrace.wiznote.data.local.SessionStore
 import com.awangbrace.wiznote.data.repository.SharedImagePayload
 import com.awangbrace.wiznote.data.repository.WizAccountTransferManager
+import com.awangbrace.wiznote.data.nativecore.NativeNoteRecord
+import com.awangbrace.wiznote.data.nativecore.NativePendingOp
 import com.awangbrace.wiznote.data.nativecore.NativeShareLinkInfo
 import com.awangbrace.wiznote.data.repository.WizRepository
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -97,7 +99,14 @@ data class WizUiState(
     val activeGroupReadOnly: Boolean = false,
     val activeShareLink: NativeShareLinkInfo? = null,
     val isShareLoading: Boolean = false,
-    val shareError: String? = null
+    val shareError: String? = null,
+    val trashedNotes: List<NativeNoteRecord> = emptyList(),
+    val isTrashLoading: Boolean = false,
+    val pendingOps: List<NativePendingOp> = emptyList(),
+    val isPendingOpsLoading: Boolean = false,
+    val activeBacklinks: List<NoteEntity> = emptyList(),
+    val resourceCacheFileCount: Long = 0L,
+    val resourceCacheBytes: Long = 0L
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1132,6 +1141,197 @@ class WizViewModel(
                     )
                 }
             }
+        }
+    }
+
+    fun loadTrashedNotes() {
+        val kbGuid = _uiState.value.activeKbGuid
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTrashLoading = true) }
+            runCatching { repository.listTrashedNotes(kbGuid) }
+                .onSuccess { list ->
+                    _uiState.update { it.copy(isTrashLoading = false, trashedNotes = list) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isTrashLoading = false, errorMessage = "加载回收站失败：${err.message}") }
+                }
+        }
+    }
+
+    fun restoreTrashedNote(kbId: String, noteId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTrashLoading = true) }
+            runCatching { repository.restoreTrashedNote(noteId, kbId) }
+                .onSuccess {
+                    val refreshed = runCatching { repository.listTrashedNotes(kbId) }.getOrDefault(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            isTrashLoading = false,
+                            trashedNotes = refreshed,
+                            statusMessage = "已从回收站恢复笔记"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isTrashLoading = false, errorMessage = "恢复失败：${err.message}") }
+                }
+        }
+    }
+
+    fun purgeTrashedNote(kbId: String, noteId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTrashLoading = true) }
+            runCatching { repository.purgeTrashedNote(noteId, kbId) }
+                .onSuccess {
+                    val refreshed = runCatching { repository.listTrashedNotes(kbId) }.getOrDefault(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            isTrashLoading = false,
+                            trashedNotes = refreshed,
+                            statusMessage = "已彻底删除本地记录"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isTrashLoading = false, errorMessage = "彻底删除失败：${err.message}") }
+                }
+        }
+    }
+
+    fun loadPendingOps() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPendingOpsLoading = true) }
+            runCatching { repository.listPendingOps(null) }
+                .onSuccess { ops ->
+                    _uiState.update { it.copy(isPendingOpsLoading = false, pendingOps = ops) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isPendingOpsLoading = false, errorMessage = "加载同步队列失败：${err.message}") }
+                }
+        }
+    }
+
+    fun retryPendingOp(opId: String) {
+        val kbGuid = _uiState.value.activeKbGuid
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPendingOpsLoading = true) }
+            runCatching { repository.retryPendingOp(opId, kbGuid) }
+                .onSuccess {
+                    val ops = runCatching { repository.listPendingOps(null) }.getOrDefault(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            isPendingOpsLoading = false,
+                            pendingOps = ops,
+                            statusMessage = "已重新触发该同步任务"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isPendingOpsLoading = false, errorMessage = "重试失败：${err.message}") }
+                }
+        }
+    }
+
+    fun discardPendingOp(opId: String) {
+        val kbGuid = _uiState.value.activeKbGuid
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPendingOpsLoading = true) }
+            runCatching { repository.discardPendingOp(opId, kbGuid) }
+                .onSuccess {
+                    val ops = runCatching { repository.listPendingOps(null) }.getOrDefault(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            isPendingOpsLoading = false,
+                            pendingOps = ops,
+                            statusMessage = "已丢弃该待同步任务"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isPendingOpsLoading = false, errorMessage = "丢弃失败：${err.message}") }
+                }
+        }
+    }
+
+    fun flushAllPendingOps() {
+        val kbGuid = _uiState.value.activeKbGuid
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPendingOpsLoading = true) }
+            runCatching { repository.flushPendingUploads(kbGuid) }
+                .onSuccess { flushed ->
+                    val ops = runCatching { repository.listPendingOps(null) }.getOrDefault(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            isPendingOpsLoading = false,
+                            pendingOps = ops,
+                            statusMessage = "同步队列已执行（成功 $flushed 条，剩余 ${ops.size} 条）"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isPendingOpsLoading = false, errorMessage = "执行同步队列失败：${err.message}") }
+                }
+        }
+    }
+
+    fun loadActiveNoteBacklinks() {
+        val note = _uiState.value.activeNote ?: return
+        val kbGuid = note.kbGuid.ifBlank { _uiState.value.activeKbGuid }
+        viewModelScope.launch {
+            val allNotes = runCatching { repository.observeAllNotes(kbGuid).first() }.getOrDefault(emptyList())
+            val backlinks = findBacklinksForNote(note, allNotes)
+            _uiState.update { it.copy(activeBacklinks = backlinks) }
+        }
+    }
+
+    companion object {
+        internal fun findBacklinksForNote(target: NoteEntity, candidates: List<NoteEntity>): List<NoteEntity> {
+            val rawTitle = target.title.trim()
+            if (rawTitle.isBlank()) return emptyList()
+            val strippedTitle = rawTitle.removeSuffix(".md").removeSuffix(".MD").trim()
+            val needles = buildSet {
+                add("[[${rawTitle.lowercase()}]]")
+                if (strippedTitle.isNotBlank()) {
+                    add("[[${strippedTitle.lowercase()}]]")
+                    add("[[${strippedTitle.lowercase()}|")
+                }
+                add("[[${rawTitle.lowercase()}|")
+            }
+            return candidates.filter { cand ->
+                if (cand.docGuid == target.docGuid) return@filter false
+                val haystack = (cand.markdownContent ?: cand.htmlContent ?: cand.abstractText).lowercase()
+                needles.any { haystack.contains(it) }
+            }.sortedByDescending { it.modified }
+        }
+    }
+
+    fun refreshResourceCacheStats() {
+        viewModelScope.launch {
+            val stats = runCatching { repository.getResourceCacheStats() }.getOrNull() ?: return@launch
+            _uiState.update {
+                it.copy(
+                    resourceCacheFileCount = stats.fileCount,
+                    resourceCacheBytes = stats.totalBytes
+                )
+            }
+        }
+    }
+
+    fun clearResourceCache() {
+        viewModelScope.launch {
+            runCatching { repository.clearResourceCache() }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            resourceCacheFileCount = 0L,
+                            resourceCacheBytes = 0L,
+                            statusMessage = "已清理离线图片/资源缓存"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = "清理资源缓存失败：${err.message}") }
+                }
         }
     }
 

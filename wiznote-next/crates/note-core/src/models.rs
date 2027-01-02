@@ -262,3 +262,9 @@ pub struct ShareLinkInfo {
     pub expire_days: Option<u32>,
     pub fallback_web_url: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResourceCacheStats {
+    pub file_count: u64,
+    pub total_bytes: u64,
+}

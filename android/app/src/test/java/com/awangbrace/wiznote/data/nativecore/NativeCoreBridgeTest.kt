@@ -1,6 +1,8 @@
 package com.awangbrace.wiznote.data.nativecore
 
 import com.google.gson.reflect.TypeToken
+import com.awangbrace.wiznote.data.local.NoteEntity
+import com.awangbrace.wiznote.ui.viewmodel.WizViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -125,6 +127,55 @@ class NativeCoreBridgeTest {
         assertEquals("https://example.invalid/wapp/pages/view/share/s/sh-1", info.shareUrl)
         assertEquals("abcd", info.password)
         assertEquals(7, info.expireDays)
+    }
+
+
+    @Test
+    fun parsePendingOpsEnvelope() {
+        val raw = """
+            {
+              "ok": true,
+              "data": [
+                {
+                  "op_id": "op-1",
+                  "idempotency_key": "k-1",
+                  "kb_id": "kb-1",
+                  "entity_type": "note",
+                  "entity_id": "doc-1",
+                  "op_type": "upsert_note",
+                  "retry_count": 2,
+                  "last_error": "timeout"
+                }
+              ]
+            }
+        """.trimIndent()
+        val type = object : com.google.gson.reflect.TypeToken<List<NativePendingOp>>() {}.type
+        val ops: List<NativePendingOp> = NativeNoteCore.parseEnvelope(raw, type)
+        assertEquals(1, ops.size)
+        assertEquals("op-1", ops[0].opId)
+        assertEquals(2, ops[0].retryCount)
+        assertEquals("timeout", ops[0].lastError)
+    }
+
+    @Test
+    fun findBacklinksMatchesTitleAndAlias() {
+        val target = NoteEntity(
+            docGuid = "d-target",
+            title = "架构设计.md",
+            category = "/Docs/",
+            abstractText = "",
+            htmlContent = null,
+            markdownContent = "# 架构设计",
+            created = 1L,
+            modified = 10L,
+            isMarkdown = true
+        )
+        val linker1 = target.copy(docGuid = "d-1", title = "日报.md", markdownContent = "参考 [[架构设计]] 实现", modified = 20L)
+        val linker2 = target.copy(docGuid = "d-2", title = "周报.md", markdownContent = "详见 [[架构设计|总览]]", modified = 30L)
+        val unrelated = target.copy(docGuid = "d-3", title = "杂记.md", markdownContent = "无引用", modified = 40L)
+
+        val hits = WizViewModel.findBacklinksForNote(target, listOf(target, linker1, linker2, unrelated))
+        assertEquals(listOf("d-2", "d-1"), hits.map { it.docGuid })
     }
 
 }

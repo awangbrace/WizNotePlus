@@ -426,6 +426,53 @@ class NativeCoreRepositoryAdapter(
         )
     }
 
+    suspend fun listTrashedNotes(kbGuid: String): List<NativeNoteRecord> {
+        ensureSession()
+        return NativeNoteCore.listNotes(kbGuid, includeDeleted = true)
+            .filter { it.isDeleted }
+            .sortedByDescending { it.updatedAt }
+    }
+
+    suspend fun restoreNote(docGuid: String, kbGuid: String) {
+        ensureSession()
+        NativeNoteCore.restoreNote(kbGuid, docGuid)
+        runCatching { NativeNoteCore.flushPendingOps() }
+            .onFailure { Log.w(TAG, "restoreNote flush deferred: ${it.message}") }
+        projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+    }
+
+    suspend fun purgeNote(docGuid: String, kbGuid: String) {
+        ensureSession()
+        NativeNoteCore.purgeNote(kbGuid, docGuid)
+        dao.deleteNote(docGuid)
+    }
+
+    suspend fun listPendingOps(kbGuid: String? = null): List<NativePendingOp> {
+        ensureSession()
+        return NativeNoteCore.listPendingOps(kbGuid)
+    }
+
+    suspend fun retryPendingOp(opId: String, kbGuid: String) {
+        ensureSession()
+        NativeNoteCore.retryPendingOp(opId)
+        runCatching { NativeNoteCore.flushPendingOps() }
+            .onFailure { Log.w(TAG, "retryPendingOp flush deferred: ${it.message}") }
+        projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+    }
+
+    suspend fun discardPendingOp(opId: String, kbGuid: String) {
+        ensureSession()
+        NativeNoteCore.discardPendingOp(opId)
+        projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+    }
+
+    suspend fun resourceCacheStats(): NativeResourceCacheStats =
+        NativeNoteCore.resourceCacheStats()
+
+    suspend fun clearResourceCache() {
+        NativeNoteCore.clearResourceCache()
+    }
+
     private fun includeLegacyFlag(kbGuid: String): Int =
         if (kbGuid.isBlank() || kbGuid == sessionStore.kbGuid) 1 else 0
 
