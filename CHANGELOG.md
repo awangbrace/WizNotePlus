@@ -3,6 +3,23 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
 仓库唯一版本真源为根目录 [`VERSION`](VERSION)，发布标签格式为 `v<MAJOR>.<MINOR>.<PATCH>`（预发布为 `v<MAJOR>.<MINOR>.<PATCH>-<label>.<N>`）。
 
+## [2.14.0] - 2027-01-02
+
+### Added
+- **WizNote Next PC 客户端（Tauri 2 + React + CodeMirror 6 + Rust `note-core`，`next-v0.1.0`）**：
+  - 引入新一代跨平台桌面端 `wiznote-next/` 与架构文档 `doc/NEXT_PC_ARCHITECTURE.md`，支持 Windows（`.msi` / `-setup.exe` / `-portable.zip`）与 Linux（`.deb` / `.AppImage`）双平台自动打包与 Release。
+  - 实现 SQLite + FTS5 全文搜索、离线队列 `pending_ops`（支持指数退避、重试/丢弃管理）、冲突副本保留与三选一冲突解决（保留本地 / 采用远端 / 两者都保留）、历史版本查看、笔记置顶、分享链接创建/撤销、资源磁盘缓存统计与清理、ZIP 批量导出及多账号免密切换（Token 存入操作系统 Keyring，磁盘 `session.json` 不落盘明文凭证）。
+  - 实现 `tls_allow_fingerprint` 叶子证书 SHA-256 指纹固定校验（基于 `rustls` 自定义 `ServerCertVerifier`）与持久化恢复。
+- **Android 端共享 Rust `note-core-jni` 引擎与群组知识库对齐**：
+  - 集成 `note-core-jni`（`arm64-v8a` / `x86_64`）与 `NativeCoreRepositoryAdapter`，实现群组知识库（只读保护与离线缓存）、冲突解决、笔记置顶、离线队列管理、双链反链检索、历史版本查看、分享链接与全库 Markdown ZIP 导出。
+
+### Fixed
+- **多账号离线队列严格隔离**：`SqliteStore::list_pending_ops`、`list_ready_pending_ops` 与 `NoteCoreFacade::flush_pending_ops` 按当前 `account_id` 过滤，防止切换账号后跨账号提交或展示离线队列。
+- **冲突处理与远端同步完善**：加固 `WizServerAdapter::fetch_note` 对 404/3001 不存在错误与 `dataVersion` 的解析、支持 409 冲突回退；已同步冲突副本丢弃时自动入队远端删除；PC 端解决冲突后自动关闭废弃标签页并触发 flush。
+- **PC 端账号切换与退出清理**：切换账号/退出时重置标签页、资源 blob URL、搜索态与待同步计数，置顶列表按 `accountId` 隔离；显式退出登录同步清理当前账号的 Keyring Token；Keyring 写入失败时通过状态栏提示用户。
+- **Android 端会话与附件修复**：统一 `NativeCoreRepositoryAdapter.ensureSession` 的 `accountId` 格式（`server::user` 小写）并校验 Token 变化；附件下载直连 `/ks/object/download/...` 避免误请求内联资源路径。
+- **ZIP 导出重名去重修复**：双端 ZIP 导出在同目录同名且 ID 前 6 位冲突时自动循环递增后缀，避免 `ZipException: duplicate entry`。
+
 ## [2.13.3] - 2026-12-24
 
 ### Fixed
