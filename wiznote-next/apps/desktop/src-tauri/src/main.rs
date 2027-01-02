@@ -5,8 +5,8 @@ use note_core::db::LocalStore;
 use note_core::facade::NoteCoreFacade;
 use note_core::models::{
     FlushReport, Folder, LoginRequest, NoteFormat, NoteRecord, PendingOpRecord, RemoteKb,
-    RemoteNoteBody, RemoteResource, RevisionMeta, SaveNoteInput, SearchHit, ServerCapabilities, ShareLinkInfo,
-    SyncReport, Tag, TagUpsert,
+    RemoteNoteBody, RemoteResource, ResourceCacheStats, RevisionMeta, SaveNoteInput, SearchHit,
+    ServerCapabilities, ShareLinkInfo, SyncReport, Tag, TagUpsert,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -526,7 +526,11 @@ fn main() {
             download_resource,
             search_notes,
             check_note_writable,
-            sync_kb
+            sync_kb,
+            resource_cache_stats,
+            clear_resource_cache,
+            create_share_link,
+            revoke_share_link
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

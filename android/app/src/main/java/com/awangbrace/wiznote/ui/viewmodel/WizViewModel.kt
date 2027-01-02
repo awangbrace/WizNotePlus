@@ -1254,10 +1254,9 @@ class WizViewModel(
     }
 
     fun flushAllPendingOps() {
-        val kbGuid = _uiState.value.activeKbGuid
         viewModelScope.launch {
             _uiState.update { it.copy(isPendingOpsLoading = true) }
-            runCatching { repository.flushPendingUploads(kbGuid) }
+            runCatching { repository.flushPendingUploads() }
                 .onSuccess { flushed ->
                     val ops = runCatching { repository.listPendingOps(null) }.getOrDefault(emptyList())
                     _uiState.update {
