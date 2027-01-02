@@ -10,7 +10,7 @@ use note_core::models::{
     SaveNoteInput, ServerCapabilities, Session, Tag, TagUpsert, UpsertResult,
 };
 use note_core::sync::SyncAdapter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -20,6 +20,8 @@ struct MockAdapter {
     last_cursors: Mutex<BTreeMap<String, String>>,
     upsert_calls: Mutex<usize>,
     batch: Mutex<ChangeBatch>,
+    /// When set, `upsert_note` returns this server id instead of the client id.
+    rekey_map: Mutex<HashMap<String, String>>,
 }
 
 #[async_trait]
@@ -137,7 +139,13 @@ impl SyncAdapter for MockAdapter {
             });
         }
         Ok(UpsertResult::Ok {
-            note_id: note.note_id.clone(),
+            note_id: self
+                .rekey_map
+                .lock()
+                .unwrap()
+                .get(&note.note_id)
+                .cloned()
+                .unwrap_or_else(|| note.note_id.clone()),
             remote_version: 5,
         })
     }
@@ -370,9 +378,18 @@ async fn facade_sync_save_conflict_and_read_only_guards() {
         .unwrap();
     let flush = facade.flush_pending_ops().await.unwrap();
     assert_eq!(flush.conflicts, 1);
+    assert_eq!(flush.conflict_copies.len(), 1);
+    assert_eq!(flush.conflict_copies[0].original_note_id, saved.note_id);
     let all_notes = facade.list_notes("kb-personal", false).unwrap();
     assert_eq!(all_notes.len(), 2);
     assert!(all_notes.iter().any(|n| n.conflict_of.as_deref() == Some(&saved.note_id)));
+    let copy_id = flush.conflict_copies[0].copy_note_id.clone();
+    let kept = facade
+        .resolve_conflict("kb-personal", &copy_id, "keep_local")
+        .unwrap();
+    assert_eq!(kept.note_id, saved.note_id);
+    assert_eq!(kept.body, "# Local Conflict Edit");
+    assert!(facade.get_note("kb-personal", &copy_id).unwrap().is_none());
 }
 
 #[test]
@@ -853,4 +870,195 @@ async fn resource_disk_cache_serves_offline_after_download_and_deduplicates() {
     assert_eq!(after.file_count, 0);
     assert_eq!(after.total_bytes, 0);
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn flush_rekey_reports_server_id_for_same_title_notes() {
+    let adapter = Arc::new(MockAdapter::default());
+    adapter
+        .rekey_map
+        .lock()
+        .unwrap()
+        .insert("local-a".to_string(), "srv-a".to_string());
+    adapter
+        .rekey_map
+        .lock()
+        .unwrap()
+        .insert("local-b".to_string(), "srv-b".to_string());
+    let store = LocalStore::open_in_memory().unwrap();
+    let facade = NoteCoreFacade::new(store, adapter);
+    facade
+        .login(LoginRequest {
+            server_url: "https://mock".to_string(),
+            user_id: "alice".to_string(),
+            password: "pw".to_string(),
+            tls_ca_pem: None,
+            tls_allow_fingerprint: None,
+            trust_self_signed: false,
+        })
+        .await
+        .unwrap();
+    for id in ["local-a", "local-b"] {
+        facade
+            .save_note(SaveNoteInput {
+                kb_id: "kb-personal".to_string(),
+                note_id: Some(id.to_string()),
+                folder_path: "/同名".to_string(),
+                title: "同名.md".to_string(),
+                body: format!("body-{id}"),
+                tag_ids: vec![],
+            })
+            .unwrap();
+    }
+    let flush = facade.flush_pending_ops().await.unwrap();
+    assert_eq!(flush.rekeyed.len(), 2);
+    let mut pairs: Vec<(String, String)> = flush
+        .rekeyed
+        .iter()
+        .map(|r| (r.from_note_id.clone(), r.to_note_id.clone()))
+        .collect();
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![
+            ("local-a".to_string(), "srv-a".to_string()),
+            ("local-b".to_string(), "srv-b".to_string()),
+        ]
+    );
+    assert!(facade.get_note("kb-personal", "local-a").unwrap().is_none());
+    assert!(facade.get_note("kb-personal", "local-b").unwrap().is_none());
+    let a = facade.get_note("kb-personal", "srv-a").unwrap().unwrap();
+    let b = facade.get_note("kb-personal", "srv-b").unwrap().unwrap();
+    assert_eq!(a.title, b.title);
+    assert_eq!(a.body, "body-local-a");
+    assert_eq!(b.body, "body-local-b");
+}
+
+#[test]
+fn sync_summary_keeps_local_pin() {
+    let store = LocalStore::open_in_memory().unwrap();
+    let kb = RemoteKb {
+        kb_id: "kb-p".to_string(),
+        kind: KbKind::Personal,
+        name: "Personal".to_string(),
+        server_url: "https://mock".to_string(),
+        role_level: 0,
+        is_read_only: false,
+    };
+    store.upsert_kb("acc", &kb).unwrap();
+    store
+        .save_local_note(&NoteRecord {
+            kb_id: "kb-p".to_string(),
+            note_id: "n1".to_string(),
+            account_id: "acc".to_string(),
+            folder_path: "/".to_string(),
+            title: "Pin.md".to_string(),
+            format: NoteFormat::Md,
+            body: "pinned body".to_string(),
+            remote_version: 1,
+            body_version: 1,
+            local_rev: 1,
+            dirty: false,
+            conflict_of: None,
+            is_pinned: true,
+            is_deleted: false,
+            created_at: 1,
+            updated_at: 1,
+            last_opened_at: None,
+            tag_ids: vec![],
+        })
+        .unwrap();
+    store
+        .upsert_note_summary(
+            &NoteSummary {
+                kb_id: "kb-p".to_string(),
+                note_id: "n1".to_string(),
+                account_id: "acc".to_string(),
+                folder_path: "/".to_string(),
+                title: "Pin.md".to_string(),
+                format: NoteFormat::Md,
+                remote_version: 2,
+                local_rev: 1,
+                dirty: false,
+                conflict_of: None,
+                is_pinned: false,
+                is_deleted: false,
+                updated_at: 2,
+                tag_ids: vec![],
+            },
+            "",
+        )
+        .unwrap();
+    let note = store.get_note_record("kb-p", "n1").unwrap().unwrap();
+    assert!(note.is_pinned);
+    assert_eq!(note.remote_version, 2);
+}
+
+#[tokio::test]
+async fn resolve_conflict_keep_remote_and_keep_both() {
+    let adapter = Arc::new(MockAdapter::default());
+    let store = LocalStore::open_in_memory().unwrap();
+    let facade = NoteCoreFacade::new(store, adapter.clone());
+    facade
+        .login(LoginRequest {
+            server_url: "https://mock".to_string(),
+            user_id: "alice".to_string(),
+            password: "pw".to_string(),
+            tls_ca_pem: None,
+            tls_allow_fingerprint: None,
+            trust_self_signed: false,
+        })
+        .await
+        .unwrap();
+    let saved = facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: Some("doc-1".to_string()),
+            folder_path: "/".to_string(),
+            title: "Note.md".to_string(),
+            body: "v1".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    facade.flush_pending_ops().await.unwrap();
+    *adapter.conflict_once.lock().unwrap() = true;
+    facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: Some(saved.note_id.clone()),
+            folder_path: "/".to_string(),
+            title: "Note.md".to_string(),
+            body: "local edit".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    let flush = facade.flush_pending_ops().await.unwrap();
+    let copy_id = flush.conflict_copies[0].copy_note_id.clone();
+    let both = facade
+        .resolve_conflict("kb-personal", &copy_id, "keep_both")
+        .unwrap();
+    assert!(both.conflict_of.is_none());
+    assert_eq!(both.note_id, copy_id);
+    assert!(facade.get_note("kb-personal", &saved.note_id).unwrap().is_some());
+    facade.flush_pending_ops().await.unwrap();
+
+    *adapter.conflict_once.lock().unwrap() = true;
+    facade
+        .save_note(SaveNoteInput {
+            kb_id: "kb-personal".to_string(),
+            note_id: Some(saved.note_id.clone()),
+            folder_path: "/".to_string(),
+            title: "Note.md".to_string(),
+            body: "second local".to_string(),
+            tag_ids: vec![],
+        })
+        .unwrap();
+    let flush = facade.flush_pending_ops().await.unwrap();
+    let copy_id = flush.conflict_copies[0].copy_note_id.clone();
+    let remote = facade
+        .resolve_conflict("kb-personal", &copy_id, "keep_remote")
+        .unwrap();
+    assert_eq!(remote.note_id, saved.note_id);
+    assert_eq!(remote.body, "REMOTE VERSION");
+    assert!(facade.get_note("kb-personal", &copy_id).unwrap().is_none());
 }

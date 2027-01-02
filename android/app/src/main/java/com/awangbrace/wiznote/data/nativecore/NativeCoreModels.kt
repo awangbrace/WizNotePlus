@@ -97,8 +97,29 @@ data class NativeFlushReport(
     @SerializedName("succeeded") val succeeded: Int = 0,
     @SerializedName("failed") val failed: Int = 0,
     @SerializedName("conflicts") val conflicts: Int = 0,
-    @SerializedName("skipped") val skipped: Int = 0
+    @SerializedName("skipped") val skipped: Int = 0,
+    @SerializedName("rekeyed") val rekeyed: List<NativeNoteIdRekey>? = emptyList(),
+    @SerializedName("conflict_copies") val conflictCopies: List<NativeConflictCopy>? = emptyList()
 )
+
+data class NativeNoteIdRekey(
+    @SerializedName("kb_id") val kbId: String = "",
+    @SerializedName("from_note_id") val fromNoteId: String = "",
+    @SerializedName("to_note_id") val toNoteId: String = ""
+)
+
+data class NativeConflictCopy(
+    @SerializedName("kb_id") val kbId: String = "",
+    @SerializedName("copy_note_id") val copyNoteId: String = "",
+    @SerializedName("original_note_id") val originalNoteId: String = "",
+    @SerializedName("title") val title: String = ""
+)
+
+class NativeConflictException(
+    val originalDocGuid: String,
+    val copyDocGuid: String,
+    val copyTitle: String
+) : Exception("检测到同步冲突，本地修改已暂存为「$copyTitle」")
 
 data class NativePendingOp(
     @SerializedName("op_id") val opId: String = "",

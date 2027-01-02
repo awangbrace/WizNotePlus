@@ -7,9 +7,10 @@ use crate::db::{sha256_hex, sha256_hex_bytes, LocalStore};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ResourceCacheStats,
-    FlushReport, Folder, LocalNoteUpload, LoginRequest, NoteFormat, NoteRecord, PendingOpRecord,
-    RemoteKb, RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta, SaveNoteInput,
-    SearchHit, ServerCapabilities, Session, ShareLinkInfo, SyncReport, Tag, TagUpsert, UpsertResult,
+    FlushReport, Folder, LocalNoteUpload, LoginRequest, NoteFormat, NoteIdRekey, NoteRecord,
+    PendingOpRecord, RemoteKb, RemoteNoteBody, RemoteResource, ResourceUpload, RevisionMeta,
+    SaveNoteInput, SearchHit, ServerCapabilities, Session, ShareLinkInfo, SyncReport, Tag,
+    TagUpsert, UpsertResult, ConflictCopy,
 };
 use crate::sync::SyncAdapter;
 
@@ -113,6 +114,30 @@ pub struct NoteCoreFacade {
     store: Mutex<LocalStore>,
     adapter: Arc<dyn SyncAdapter>,
     session: RwLock<Option<Session>>,
+}
+
+struct FlushApplied {
+    rekey: Option<NoteIdRekey>,
+    conflict: Option<ConflictCopy>,
+}
+
+fn flush_applied() -> FlushApplied {
+    FlushApplied {
+        rekey: None,
+        conflict: None,
+    }
+}
+
+fn conflict_copy_title(title: &str) -> String {
+    format!("{title}（冲突副本）")
+}
+
+fn title_without_conflict_suffix(title: &str) -> String {
+    title
+        .strip_suffix("（冲突副本）")
+        .unwrap_or(title)
+        .trim()
+        .to_string()
 }
 
 impl NoteCoreFacade {
@@ -820,6 +845,74 @@ impl NoteCoreFacade {
         Ok(())
     }
 
+    pub fn set_note_pinned(&self, kb_id: &str, note_id: &str, pinned: bool) -> CoreResult<NoteRecord> {
+        let store = self.store.lock().expect("store lock poisoned");
+        store.set_note_pinned(kb_id, note_id, pinned)?;
+        store
+            .get_note_record(kb_id, note_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("note {kb_id}/{note_id}")))
+    }
+
+    /// Resolves a conflict copy created by [`Self::flush_pending_ops`].
+    /// `keep_local` writes the copy back onto the original and deletes the copy.
+    /// `keep_remote` deletes the copy. `keep_both` clears the conflict flag and keeps both notes.
+    pub fn resolve_conflict(
+        &self,
+        kb_id: &str,
+        copy_note_id: &str,
+        action: &str,
+    ) -> CoreResult<NoteRecord> {
+        let copy = {
+            let store = self.store.lock().expect("store lock poisoned");
+            store.get_note_record(kb_id, copy_note_id)?.ok_or_else(|| {
+                CoreError::NotFound(format!("conflict copy {kb_id}/{copy_note_id}"))
+            })?
+        };
+        let original_id = copy.conflict_of.clone().ok_or_else(|| {
+            CoreError::NotFound(format!("note {copy_note_id} is not a conflict copy"))
+        })?;
+        match action {
+            "keep_local" => {
+                let title = title_without_conflict_suffix(&copy.title);
+                let saved = self.save_note(SaveNoteInput {
+                    kb_id: kb_id.to_string(),
+                    note_id: Some(original_id),
+                    folder_path: copy.folder_path,
+                    title: if title.is_empty() {
+                        copy.title
+                    } else {
+                        title
+                    },
+                    body: copy.body,
+                    tag_ids: copy.tag_ids,
+                })?;
+                self.discard_conflict_copy(kb_id, copy_note_id)?;
+                Ok(saved)
+            }
+            "keep_remote" => {
+                self.discard_conflict_copy(kb_id, copy_note_id)?;
+                let store = self.store.lock().expect("store lock poisoned");
+                store.get_note_record(kb_id, &original_id)?.ok_or_else(|| {
+                    CoreError::NotFound(format!("note {kb_id}/{original_id}"))
+                })
+            }
+            "keep_both" => {
+                let store = self.store.lock().expect("store lock poisoned");
+                store.clear_conflict_of(kb_id, copy_note_id)?;
+                store.get_note_record(kb_id, copy_note_id)?.ok_or_else(|| {
+                    CoreError::NotFound(format!("note {kb_id}/{copy_note_id}"))
+                })
+            }
+            other => Err(CoreError::NotFound(format!("unknown conflict action: {other}"))),
+        }
+    }
+
+    fn discard_conflict_copy(&self, kb_id: &str, copy_note_id: &str) -> CoreResult<()> {
+        let store = self.store.lock().expect("store lock poisoned");
+        store.delete_pending_ops_for_note(kb_id, copy_note_id)?;
+        store.purge_note_local(kb_id, copy_note_id)
+    }
+
     /// Creates an editable standard Markdown copy of a legacy read-only HTML note
     /// without modifying or overwriting the original note.
     pub fn convert_legacy_note_to_md_copy(
@@ -893,7 +986,7 @@ impl NoteCoreFacade {
                 continue;
             }
 
-            let res: CoreResult<Option<NoteRecord>> = async {
+            let res: CoreResult<FlushApplied> = async {
                 match (op.entity_type.as_str(), op.op_type.as_str()) {
                 ("note", "create") | ("note", "update") => {
                     let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
@@ -949,29 +1042,46 @@ impl NoteCoreFacade {
                             remote_version,
                         } => {
                             let store = self.store.lock().expect("store lock poisoned");
-                            if server_note_id != upload.note_id {
+                            let rekey = if server_note_id != upload.note_id {
                                 store.rekey_note_id(
                                     &kb.kb_id,
                                     &upload.note_id,
                                     &server_note_id,
                                     remote_version,
                                 )?;
+                                Some(NoteIdRekey {
+                                    kb_id: kb.kb_id.clone(),
+                                    from_note_id: upload.note_id.clone(),
+                                    to_note_id: server_note_id,
+                                })
                             } else {
                                 store.mark_note_synced(
                                     &kb.kb_id,
                                     &upload.note_id,
                                     remote_version,
                                 )?;
-                            }
-                            Ok(None)
+                                None
+                            };
+                            Ok(FlushApplied {
+                                rekey,
+                                conflict: None,
+                            })
                         }
                         UpsertResult::Conflict { remote_snapshot } => {
+                            let copy_id = Uuid::now_v7().to_string();
+                            let kept_pin = {
+                                let store = self.store.lock().expect("store lock poisoned");
+                                store
+                                    .get_note_record(&kb.kb_id, &upload.note_id)?
+                                    .map(|n| n.is_pinned)
+                                    .unwrap_or(false)
+                            };
                             let conflict_copy = NoteRecord {
                                 kb_id: kb.kb_id.clone(),
-                                note_id: Uuid::now_v7().to_string(),
+                                note_id: copy_id.clone(),
                                 account_id: session.account_id.clone(),
                                 folder_path: upload.folder_path.clone(),
-                                title: format!("{}（冲突副本）", upload.title),
+                                title: conflict_copy_title(&upload.title),
                                 format: NoteFormat::Md,
                                 body: upload.body.clone(),
                                 remote_version: 0,
@@ -979,7 +1089,7 @@ impl NoteCoreFacade {
                                 local_rev: 1,
                                 dirty: true,
                                 conflict_of: Some(upload.note_id.clone()),
-                                is_pinned: false,
+                                is_pinned: kept_pin,
                                 is_deleted: false,
                                 created_at: now,
                                 updated_at: now,
@@ -999,17 +1109,49 @@ impl NoteCoreFacade {
                                 local_rev: 1,
                                 dirty: false,
                                 conflict_of: None,
-                                is_pinned: false,
+                                is_pinned: kept_pin,
                                 is_deleted: false,
                                 created_at: remote_snapshot.updated_at,
                                 updated_at: remote_snapshot.updated_at,
                                 last_opened_at: None,
                                 tag_ids: remote_snapshot.tag_ids,
                             };
+                            let copy_payload = serde_json::json!({
+                                "note_id": conflict_copy.note_id,
+                                "title": conflict_copy.title,
+                                "folder_path": conflict_copy.folder_path,
+                                "format": "md",
+                                "body": conflict_copy.body,
+                                "tag_ids": conflict_copy.tag_ids,
+                                "base_version": None::<u64>,
+                            });
                             let store = self.store.lock().expect("store lock poisoned");
                             store.save_local_note(&remote_rec)?;
                             store.save_local_note(&conflict_copy)?;
-                            Ok(Some(conflict_copy))
+                            let idem_key = format!(
+                                "note:conflict-copy:{}:{}:{}",
+                                kb.kb_id, upload.note_id, copy_id
+                            );
+                            store.enqueue_pending_op(
+                                &Uuid::now_v7().to_string(),
+                                &idem_key,
+                                &session.account_id,
+                                &kb.kb_id,
+                                "note",
+                                &copy_id,
+                                "create",
+                                &copy_payload.to_string(),
+                                now,
+                            )?;
+                            Ok(FlushApplied {
+                                rekey: None,
+                                conflict: Some(ConflictCopy {
+                                    kb_id: kb.kb_id.clone(),
+                                    copy_note_id: copy_id,
+                                    original_note_id: upload.note_id.clone(),
+                                    title: conflict_copy.title,
+                                }),
+                            })
                         }
                     }
                 }
@@ -1021,7 +1163,7 @@ impl NoteCoreFacade {
                         .await?;
                     let store = self.store.lock().expect("store lock poisoned");
                     store.mark_note_deleted(&kb.kb_id, &op.entity_id, true, now, false)?;
-                    Ok(None)
+                    Ok(flush_applied())
                 }
                 ("note", "restore") => {
                     self.adapter
@@ -1029,42 +1171,45 @@ impl NoteCoreFacade {
                         .await?;
                     let store = self.store.lock().expect("store lock poisoned");
                     store.mark_note_deleted(&kb.kb_id, &op.entity_id, false, now, false)?;
-                    Ok(None)
+                    Ok(flush_applied())
                 }
                 ("folder", "create") => {
                     let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
                     let path = v.get("path").and_then(|x| x.as_str()).unwrap_or(&op.entity_id);
                     self.adapter.create_folder(&session, &kb, path).await?;
-                    Ok(None)
+                    Ok(flush_applied())
                 }
                 ("folder", "move") => {
                     let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
                     let old_path = v.get("old_path").and_then(|x| x.as_str()).unwrap_or("");
                     let new_path = v.get("new_path").and_then(|x| x.as_str()).unwrap_or(&op.entity_id);
                     self.adapter.rename_folder(&session, &kb, old_path, new_path).await?;
-                    Ok(None)
+                    Ok(flush_applied())
                 }
                 ("folder", "delete") => {
                     let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
                     let path = v.get("path").and_then(|x| x.as_str()).unwrap_or(&op.entity_id);
                     self.adapter.delete_folder(&session, &kb, path).await?;
-                    Ok(None)
+                    Ok(flush_applied())
                 }
-                _ => Ok(None),
+                _ => Ok(flush_applied()),
                 }
             }
             .await;
 
             match res {
-                Ok(None) => {
+                Ok(applied) => {
                     let store = self.store.lock().expect("store lock poisoned");
                     store.delete_pending_op(&op.op_id)?;
-                    report.succeeded += 1;
-                }
-                Ok(Some(_copy)) => {
-                    let store = self.store.lock().expect("store lock poisoned");
-                    store.delete_pending_op(&op.op_id)?;
-                    report.conflicts += 1;
+                    if let Some(rekey) = applied.rekey {
+                        report.rekeyed.push(rekey);
+                    }
+                    if let Some(conflict) = applied.conflict {
+                        report.conflict_copies.push(conflict);
+                        report.conflicts += 1;
+                    } else {
+                        report.succeeded += 1;
+                    }
                 }
                 Err(err) => {
                     failed_entities.insert(entity_key);

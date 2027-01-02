@@ -28,6 +28,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -137,6 +138,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.awangbrace.wiznote.data.api.WizTlsHelper
+import com.awangbrace.wiznote.data.nativecore.NativeAlignment
 import com.awangbrace.wiznote.domain.WebArticleClipper
 import com.awangbrace.wiznote.domain.WizHtmlMarkdownConverter
 import com.awangbrace.wiznote.ui.home.MoveNoteFolderDialog
@@ -167,15 +169,16 @@ fun NoteEditorScreen(
     val isDark = isSystemInDarkTheme()
     val scope = rememberCoroutineScope()
 
-    var title by remember(note?.docGuid) { mutableStateOf(note?.title.orEmpty()) }
-    var category by remember(note?.docGuid) { mutableStateOf(note?.category ?: "/My Notes/") }
-    var bodyField by remember(note?.docGuid) {
+    val editorKey = note?.docGuid to uiState.editorEpoch
+    var title by remember(editorKey) { mutableStateOf(note?.title.orEmpty()) }
+    var category by remember(editorKey) { mutableStateOf(note?.category ?: "/My Notes/") }
+    var bodyField by remember(editorKey) {
         val initText = if (note?.isMarkdown == true) note.markdownContent.orEmpty()
         else note?.htmlContent.orEmpty()
         mutableStateOf(TextFieldValue(initText))
     }
-    var savedTitle by remember(note?.docGuid) { mutableStateOf(note?.title.orEmpty()) }
-    var savedBody by remember(note?.docGuid) {
+    var savedTitle by remember(editorKey) { mutableStateOf(note?.title.orEmpty()) }
+    var savedBody by remember(editorKey) {
         mutableStateOf(
             if (note?.isMarkdown == true) note.markdownContent.orEmpty()
             else note?.htmlContent.orEmpty()
@@ -445,6 +448,19 @@ fun NoteEditorScreen(
                                     showBacklinksSheet = true
                                 }
                             )
+                            if (note != null &&
+                                NativeAlignment.shouldOfferLegacyConvert(note.isMarkdown) &&
+                                !uiState.activeGroupReadOnly
+                            ) {
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Default.Edit, null) },
+                                    text = { Text("转为 Markdown 副本") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        viewModel.convertActiveNoteToMarkdown()
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 leadingIcon = { Icon(Icons.Default.Share, null) },
                                 text = { Text("导出为 Markdown (.md)") },
@@ -1009,24 +1025,31 @@ fun NoteEditorScreen(
     uiState.activeConflict?.let { conflict ->
         val remoteTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
             .format(Date(conflict.remoteModified))
+        val nativeCopy = conflict.nativeCopyId != null
         AlertDialog(
             onDismissRequest = { viewModel.dismissConflict() },
             title = { Text("检测到同步冲突") },
             text = {
-                Text("服务端在 $remoteTime 有更新的版本（可能来自 PC 端 WizNotePlus）。请选择处理方式：")
+                Text(
+                    if (nativeCopy) {
+                        "服务器已有较新版本。你的修改已暂存为「${conflict.nativeCopyTitle ?: "冲突副本"}」。"
+                    } else {
+                        "服务端在 $remoteTime 有更新的版本（可能来自 PC 端 WizNotePlus）。请选择处理方式："
+                    }
+                )
             },
             confirmButton = {
                 TextButton(onClick = { viewModel.resolveConflictSaveCopy() }) {
-                    Text("另存为冲突副本")
+                    Text(if (nativeCopy) "两个都留" else "另存为冲突副本")
                 }
             },
             dismissButton = {
                 Row {
                     TextButton(onClick = { viewModel.resolveConflictForceOverwrite() }) {
-                        Text("覆盖服务端", color = MaterialTheme.colorScheme.error)
+                        Text(if (nativeCopy) "保留本地" else "覆盖服务端", color = MaterialTheme.colorScheme.error)
                     }
                     TextButton(onClick = { viewModel.resolveConflictReloadServer() }) {
-                        Text("拉取最新")
+                        Text(if (nativeCopy) "采用远端" else "拉取最新")
                     }
                 }
             }
@@ -1101,7 +1124,14 @@ fun NoteEditorScreen(
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val current = note
+                                        if (current != null) {
+                                            viewModel.previewHistoryRevision(current.docGuid, item)
+                                        }
+                                    }
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text("版本 #${item.version}", fontWeight = FontWeight.SemiBold)
@@ -1113,6 +1143,28 @@ fun NoteEditorScreen(
                 }
             }
         }
+    }
+
+    if (uiState.revisionPreview != null || uiState.isRevisionLoading) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissRevisionPreview() },
+            title = { Text(uiState.revisionPreviewTitle ?: "历史版本") },
+            text = {
+                if (uiState.isRevisionLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else {
+                    Text(
+                        text = uiState.revisionPreview.orEmpty().ifBlank { "（空正文）" },
+                        modifier = Modifier
+                            .height(320.dp)
+                            .verticalScroll(rememberScrollState())
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.dismissRevisionPreview() }) { Text("关闭") }
+            }
+        )
     }
 
     if (showBacklinksSheet) {

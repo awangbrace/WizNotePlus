@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::models::{
     Folder, KbKind, NoteFormat, NoteRecord, NoteSummary, PendingOpRecord, RemoteKb,
     ResourceCacheStats, SearchHit, Tag,
@@ -513,7 +513,7 @@ impl LocalStore {
                  WHEN excluded.content_hash = '' THEN notes.content_hash
                  ELSE excluded.content_hash
                END,
-               is_pinned = excluded.is_pinned,
+               is_pinned = notes.is_pinned,
                is_deleted = excluded.is_deleted,
                updated_at = excluded.updated_at
              WHERE notes.dirty = 0",
@@ -738,6 +738,33 @@ impl LocalStore {
         self.conn.execute(
             "UPDATE notes SET last_opened_at = ?3 WHERE kb_id = ?1 AND note_id = ?2",
             params![kb_id, note_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_note_pinned(&self, kb_id: &str, note_id: &str, pinned: bool) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE notes SET is_pinned = ?3 WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id, if pinned { 1 } else { 0 }],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("note {kb_id}/{note_id}")));
+        }
+        Ok(())
+    }
+
+    pub fn clear_conflict_of(&self, kb_id: &str, note_id: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE notes SET conflict_of = NULL WHERE kb_id = ?1 AND note_id = ?2",
+            params![kb_id, note_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_pending_ops_for_note(&self, kb_id: &str, note_id: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM pending_ops WHERE kb_id = ?1 AND entity_type = 'note' AND entity_id = ?2",
+            params![kb_id, note_id],
         )?;
         Ok(())
     }

@@ -84,7 +84,9 @@ data class HistoryVersionDto(
     @SerializedName("version") val version: Long = 0L,
     @SerializedName("modified") val modified: Long = 0L,
     @SerializedName("editor") val editor: String? = null,
-    @SerializedName("dataMd5") val dataMd5: String? = null
+    @SerializedName("dataMd5") val dataMd5: String? = null,
+    /** Core rev id when it is not the numeric version. Not sent by the classic HTTP list. */
+    val revId: String = ""
 )
 
 data class GroupDto(
@@ -120,6 +122,11 @@ data class CreateCategoryRequest(
 data class RenameCategoryRequest(
     @SerializedName("oldCategory") val oldCategory: String,
     @SerializedName("newCategory") val newCategory: String
+)
+
+data class CreateTagRequest(
+    @SerializedName("name") val name: String,
+    @SerializedName("parentGuid") val parentGuid: String = ""
 )
 
 data class CreateNoteRequest(

@@ -249,6 +249,20 @@ struct RevokeShareLinkParams {
     share_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SetPinnedParams {
+    kb_id: String,
+    note_id: String,
+    pinned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveConflictParams {
+    kb_id: String,
+    copy_note_id: String,
+    action: String,
+}
+
 /// Pure-Rust JSON RPC dispatcher shared between Android JNI and host unit tests.
 pub async fn dispatch_async(
     inst: &CoreInstance,
@@ -530,6 +544,22 @@ pub async fn dispatch_async(
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true }))
+        }
+        "set_note_pinned" => {
+            let p: SetPinnedParams = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let note = inst
+                .facade
+                .set_note_pinned(&p.kb_id, &p.note_id, p.pinned)
+                .map_err(|e| e.to_string())?;
+            to_val(serde_json::to_value(note))
+        }
+        "resolve_conflict" => {
+            let p: ResolveConflictParams = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let note = inst
+                .facade
+                .resolve_conflict(&p.kb_id, &p.copy_note_id, &p.action)
+                .map_err(|e| e.to_string())?;
+            to_val(serde_json::to_value(note))
         }
         other => Err(format!("unknown native core method: {other}")),
     }

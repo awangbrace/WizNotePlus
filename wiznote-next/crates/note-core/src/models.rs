@@ -22,8 +22,9 @@ pub struct Session {
     pub server_url: String,
     pub personal_kb_id: String,
     pub personal_kb_server: String,
-    /// Raw token lives in OS Keychain / Credential Manager in production builds.
-    #[serde(skip_serializing)]
+    /// Auth token. Present on the in-memory / IPC session.
+    /// Desktop disk files must omit it; see `session_file`.
+    #[serde(default)]
     pub token: String,
 }
 
@@ -250,6 +251,34 @@ pub struct FlushReport {
     pub failed: usize,
     pub conflicts: usize,
     pub skipped: usize,
+    /// Local id replaced by the server docGuid during this flush.
+    #[serde(default)]
+    pub rekeyed: Vec<NoteIdRekey>,
+    /// Conflict copies created during this flush. The original note now holds the remote body.
+    #[serde(default)]
+    pub conflict_copies: Vec<ConflictCopy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteIdRekey {
+    pub kb_id: String,
+    pub from_note_id: String,
+    pub to_note_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictCopy {
+    pub kb_id: String,
+    pub copy_note_id: String,
+    pub original_note_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    KeepLocal,
+    KeepRemote,
+    KeepBoth,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

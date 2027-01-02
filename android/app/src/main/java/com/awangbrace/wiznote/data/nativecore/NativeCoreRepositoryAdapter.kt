@@ -183,14 +183,59 @@ class NativeCoreRepositoryAdapter(
 
     suspend fun renameFolder(oldCategory: String, newName: String, kbGuid: String) {
         ensureSession()
-        val oldCore = stripTrailingSlashForCore(oldCategory)
-        val trimmed = oldCore.trim('/')
-        val parent = trimmed.substringBeforeLast('/', "")
-        val newCore = if (parent.isBlank()) "/${newName.trim()}" else "/$parent/${newName.trim()}"
+        val oldCore = NativeAlignment.stripTrailingSlashForCore(oldCategory)
+        val newCore = NativeAlignment.renamedFolderCorePath(oldCategory, newName)
         NativeNoteCore.renameFolder(kbGuid, oldCore, newCore)
         runCatching { NativeNoteCore.flushPendingOps() }
             .onFailure { Log.w(TAG, "renameFolder flush deferred: ${it.message}") }
         projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+    }
+
+    suspend fun deleteFolder(category: String, kbGuid: String) {
+        ensureSession()
+        val corePath = NativeAlignment.stripTrailingSlashForCore(category)
+        if (!NativeAlignment.canDeleteFolder(category)) {
+            throw IllegalArgumentException("不能删除根目录")
+        }
+        NativeNoteCore.deleteFolder(kbGuid, corePath)
+        runCatching { NativeNoteCore.flushPendingOps() }
+            .onFailure { Log.w(TAG, "deleteFolder flush deferred: ${it.message}") }
+        projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+    }
+
+    suspend fun createTag(name: String, kbGuid: String) {
+        ensureSession()
+        NativeNoteCore.upsertTag(kbGuid, name.trim())
+        projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+    }
+
+    suspend fun deleteTag(tagId: String, kbGuid: String) {
+        ensureSession()
+        NativeNoteCore.deleteTag(kbGuid, tagId)
+        projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+    }
+
+    suspend fun convertLegacyToMarkdownCopy(docGuid: String, kbGuid: String): SaveOutcome {
+        ensureSession()
+        val saved = NativeNoteCore.convertLegacyCopy(kbGuid, docGuid, kbGuid)
+        val flushOk = runCatching { NativeNoteCore.flushPendingOps().failed == 0 }.getOrDefault(false)
+        projectKbToRoom(kbGuid, includeLegacyFlag(kbGuid))
+        val latest = runCatching { NativeNoteCore.getNote(kbGuid, saved.noteId) }.getOrNull() ?: saved
+        val entity = toNoteEntity(latest, existing = null).copy(
+            hasPendingUpload = !flushOk || latest.dirty
+        )
+        dao.upsertNote(entity)
+        return SaveOutcome(note = entity, queuedOffline = !flushOk)
+    }
+
+    suspend fun fetchRevisionBody(docGuid: String, revId: String, kbGuid: String): NativeRemoteNoteBody {
+        ensureSession()
+        return NativeNoteCore.fetchRevision(kbGuid, docGuid, revId)
+    }
+
+    suspend fun downloadResourceBytes(docGuid: String, name: String, kbGuid: String): ByteArray {
+        ensureSession()
+        return NativeNoteCore.downloadResource(kbGuid, docGuid, name)
     }
 
     suspend fun loadNoteDetail(docGuid: String, kbGuid: String): NoteEntity {
@@ -222,31 +267,18 @@ class NativeCoreRepositoryAdapter(
             body = bodyText,
             tagIds = emptyList()
         )
-        val flushOk = runCatching {
-            val report = NativeNoteCore.flushPendingOps()
-            report.failed == 0
-        }.getOrDefault(false)
-
-        // Refresh projection so rekeyed server docGuid replaces the local temp ID when flushed.
+        val report = runCatching { NativeNoteCore.flushPendingOps() }.getOrNull()
+        val flushOk = report?.failed == 0
+        val resolvedId = report?.rekeyed.orEmpty()
+            .firstOrNull { it.fromNoteId == saved.noteId }
+            ?.toNoteId
+            ?: saved.noteId
+        if (resolvedId != saved.noteId) {
+            dao.deleteNote(saved.noteId)
+        }
         val includeLegacy = includeLegacyFlag(kbGuid)
         projectKbToRoom(kbGuid, includeLegacy)
-        val direct = runCatching { NativeNoteCore.getNote(kbGuid, saved.noteId) }.getOrNull()
-        val latest = if (direct != null) {
-            direct
-        } else {
-            // Note was rekeyed to its server docGuid during flush; remove temp ID from Room and resolve real record.
-            dao.deleteNote(saved.noteId)
-            val expectedFolder = stripTrailingSlashForCore(category)
-            runCatching { NativeNoteCore.listNotes(kbGuid, includeDeleted = false) }
-                .getOrDefault(emptyList())
-                .filter {
-                    !it.isDeleted &&
-                        it.title == finalTitle &&
-                        stripTrailingSlashForCore(it.folderPath) == expectedFolder
-                }
-                .maxByOrNull { it.updatedAt }
-                ?: saved
-        }
+        val latest = runCatching { NativeNoteCore.getNote(kbGuid, resolvedId) }.getOrNull() ?: saved
         val entity = toNoteEntity(latest, existing = null).copy(
             hasPendingUpload = !flushOk || latest.dirty
         )
@@ -276,11 +308,18 @@ class NativeCoreRepositoryAdapter(
             body = content,
             tagIds = existingTags
         )
-        val flushOk = runCatching {
-            val report = NativeNoteCore.flushPendingOps()
-            report.failed == 0
-        }.getOrDefault(false)
-
+        val report = runCatching { NativeNoteCore.flushPendingOps() }.getOrNull()
+        val flushOk = report?.failed == 0
+        val conflict = report?.conflictCopies.orEmpty().lastOrNull { it.originalNoteId == docGuid }
+        val includeLegacy = includeLegacyFlag(kbGuid)
+        projectKbToRoom(kbGuid, includeLegacy)
+        if (conflict != null) {
+            throw NativeConflictException(
+                originalDocGuid = docGuid,
+                copyDocGuid = conflict.copyNoteId,
+                copyTitle = conflict.title
+            )
+        }
         val latest = runCatching { NativeNoteCore.getNote(kbGuid, saved.noteId) }.getOrNull() ?: saved
         val entity = toNoteEntity(latest, existing).copy(
             hasPendingUpload = !flushOk || latest.dirty
@@ -289,12 +328,52 @@ class NativeCoreRepositoryAdapter(
         return SaveOutcome(note = entity, queuedOffline = !flushOk)
     }
 
+    suspend fun setPinned(docGuid: String, kbGuid: String, pinned: Boolean): NoteEntity {
+        ensureSession()
+        val existing = dao.getNoteById(docGuid)
+        val saved = NativeNoteCore.setNotePinned(kbGuid, docGuid, pinned)
+        val entity = toNoteEntity(saved, existing)
+        dao.upsertNote(entity)
+        return entity
+    }
+
+    suspend fun resolveConflict(kbGuid: String, copyNoteId: String, action: String): NoteEntity {
+        ensureSession()
+        val saved = NativeNoteCore.resolveConflict(kbGuid, copyNoteId, action)
+        if (action != "keep_both") {
+            dao.deleteNote(copyNoteId)
+        }
+        val report = runCatching { NativeNoteCore.flushPendingOps() }.getOrNull()
+        val conflict = report?.conflictCopies.orEmpty().lastOrNull()
+        val includeLegacy = includeLegacyFlag(kbGuid)
+        projectKbToRoom(kbGuid, includeLegacy)
+        if (conflict != null) {
+            throw NativeConflictException(
+                originalDocGuid = conflict.originalNoteId,
+                copyDocGuid = conflict.copyNoteId,
+                copyTitle = conflict.title
+            )
+        }
+        val latestId = saved.noteId
+        val latest = runCatching { NativeNoteCore.getNote(kbGuid, latestId) }.getOrNull() ?: saved
+        val entity = toNoteEntity(latest, dao.getNoteById(latest.noteId)).copy(
+            hasPendingUpload = report == null || report.failed > 0 || latest.dirty
+        )
+        dao.upsertNote(entity)
+        return entity
+    }
+
     suspend fun deleteNote(docGuid: String, kbGuid: String) {
         ensureSession()
         NativeNoteCore.deleteNote(kbGuid, docGuid)
         runCatching { NativeNoteCore.flushPendingOps() }
             .onFailure { Log.w(TAG, "deleteNote flush deferred: ${it.message}") }
         dao.deleteNote(docGuid)
+    }
+
+    suspend fun listNotesForExport(kbGuid: String): List<NativeNoteRecord> {
+        ensureSession()
+        return NativeNoteCore.listNotes(kbGuid, includeDeleted = false)
     }
 
     suspend fun searchNotes(query: String, kbGuid: String): List<NoteEntity> {
@@ -347,7 +426,7 @@ class NativeCoreRepositoryAdapter(
                 version = rev.version,
                 modified = rev.createdAt,
                 editor = rev.author,
-                dataMd5 = rev.revId
+                revId = rev.revId
             )
         }
     }
@@ -384,9 +463,14 @@ class NativeCoreRepositoryAdapter(
             dao.upsertTags(tagEntities)
         }
 
-        val noteEntities = notes.map { rec ->
+        val noteEntities = mutableListOf<NoteEntity>()
+        for (rec in notes) {
             val existing = dao.getNoteById(rec.noteId)
-            toNoteEntity(rec, existing)
+            var current = rec
+            if (existing?.isStarred == true && !rec.isPinned) {
+                current = runCatching { NativeNoteCore.setNotePinned(kbGuid, rec.noteId, true) }.getOrDefault(rec)
+            }
+            noteEntities.add(toNoteEntity(current, existing))
         }
         val activeIds = noteEntities.map { it.docGuid }.toSet()
         val existingSyncedIds = dao.getSyncedNoteIdsByKb(kbGuid, includeLegacy)
@@ -479,26 +563,14 @@ class NativeCoreRepositoryAdapter(
     companion object {
         private const val TAG = "NativeCoreAdapter"
 
-        internal fun toAndroidCategory(corePath: String): String {
-            val trimmed = corePath.trim()
-            if (trimmed.isEmpty() || trimmed == "/") return "/"
-            val withLeading = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
-            return if (withLeading.endsWith("/")) withLeading else "$withLeading/"
-        }
+        internal fun toAndroidCategory(corePath: String): String =
+            NativeAlignment.toAndroidCategory(corePath)
 
-        internal fun stripTrailingSlashForCore(androidCategory: String): String {
-            val trimmed = androidCategory.trim()
-            if (trimmed.isEmpty() || trimmed == "/") return "/"
-            val withLeading = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
-            val stripped = withLeading.trimEnd('/')
-            return stripped.ifEmpty { "/" }
-        }
+        internal fun stripTrailingSlashForCore(androidCategory: String): String =
+            NativeAlignment.stripTrailingSlashForCore(androidCategory)
 
-        internal fun toCoreFolderPath(parent: String, child: String): String {
-            val cleanParent = stripTrailingSlashForCore(parent)
-            val cleanChild = child.trim().trim('/')
-            return if (cleanParent == "/") "/$cleanChild" else "$cleanParent/$cleanChild"
-        }
+        internal fun toCoreFolderPath(parent: String, child: String): String =
+            NativeAlignment.toCoreFolderPath(parent, child)
 
         internal fun toGroupEntity(kb: NativeKb): GroupEntity = GroupEntity(
             kbGuid = kb.kbId,
@@ -544,7 +616,7 @@ class NativeCoreRepositoryAdapter(
                 serverDataModified = rec.remoteVersion,
                 hasPendingUpload = rec.dirty,
                 isLocalOnly = rec.remoteVersion == 0L && rec.dirty,
-                isStarred = existing?.isStarred ?: rec.isPinned,
+                isStarred = rec.isPinned,
                 tags = rec.tagIds.joinToString("*"),
                 attachmentCount = existing?.attachmentCount ?: 0,
                 kbGuid = rec.kbId

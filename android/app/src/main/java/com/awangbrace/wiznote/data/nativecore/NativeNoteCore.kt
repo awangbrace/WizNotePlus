@@ -328,6 +328,18 @@ object NativeNoteCore {
     suspend fun flushPendingOps(): NativeFlushReport =
         call("flush_pending_ops", null, NativeFlushReport::class.java)
 
+    suspend fun setNotePinned(kbId: String, noteId: String, pinned: Boolean): NativeNoteRecord = call(
+        "set_note_pinned",
+        mapOf("kb_id" to kbId, "note_id" to noteId, "pinned" to pinned),
+        NativeNoteRecord::class.java
+    )
+
+    suspend fun resolveConflict(kbId: String, copyNoteId: String, action: String): NativeNoteRecord = call(
+        "resolve_conflict",
+        mapOf("kb_id" to kbId, "copy_note_id" to copyNoteId, "action" to action),
+        NativeNoteRecord::class.java
+    )
+
     suspend fun retryPendingOp(opId: String) =
         callVoid("retry_pending_op", mapOf("op_id" to opId))
 

@@ -31,16 +31,21 @@ import {
   listNotes,
   listPendingOps,
   listRevisions,
+  listSavedAccounts,
   listTags,
   loginAccount,
   logoutAccount,
   markNoteOpenedRemote,
   purgeNoteRemote,
+  removeSavedAccount,
+  resolveConflictRemote,
   restoreNoteRemote,
   revokeShareLink,
   retryPendingOp,
   saveNote,
   searchNotes,
+  setNotePinned,
+  switchSavedAccount,
   syncKb,
   uploadResource,
   upsertTagRemote,
@@ -53,6 +58,7 @@ import {
   type ResourceCacheStats,
   type RevisionMeta,
   type SessionInfo,
+  type SavedAccount,
   type ShareLinkInfo,
   type TagItem,
 } from "./services/coreBridge";
@@ -201,6 +207,8 @@ export function App() {
     isOfflineDemo: true,
   });
   const [showLogin, setShowLogin] = useState(false);
+  const [showAccounts, setShowAccounts] = useState(false);
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccount[]>([]);
   const [showWelcome, setShowWelcome] = useState(true);
   const [kbs, setKbs] = useState<KnowledgeBase[]>(INITIAL_KBS);
   const [folders, setFolders] = useState<FolderItem[]>(INITIAL_FOLDERS);
@@ -320,8 +328,8 @@ export function App() {
         n.folder_path.toLowerCase().includes(q)
       );
     }).sort((a, b) => {
-      const ap = pinnedKeys.has(`${a.kb_id}:${a.note_id}`) ? 1 : 0;
-      const bp = pinnedKeys.has(`${b.kb_id}:${b.note_id}`) ? 1 : 0;
+      const ap = a.is_pinned || pinnedKeys.has(`${a.kb_id}:${a.note_id}`) ? 1 : 0;
+      const bp = b.is_pinned || pinnedKeys.has(`${b.kb_id}:${b.note_id}`) ? 1 : 0;
       if (ap !== bp) return bp - ap;
       if (sortBy === "title") {
         return a.title.localeCompare(b.title, "zh-CN");
@@ -615,6 +623,7 @@ export function App() {
   useEffect(() => {
     void getAppVersion().then(setAppVersion).catch(() => {});
     if (isTauriEnv()) {
+      void listSavedAccounts().then(setSavedAccounts).catch(() => {});
       void getSavedSession()
         .then((saved) => {
           if (saved && !saved.isOfflineDemo) {
@@ -671,12 +680,19 @@ export function App() {
       await flushAllPendingSaves();
       const report = await syncKb(kbId);
       const nextNotes = await refreshKbFromCore(kbId);
+      const conflicts = nextNotes.filter((n) => n.conflict_of && !n.is_deleted);
       if (report) {
         setSyncMessage(
-          `同步完成：目录 ${report.folders_updated}，笔记 ${report.notes_updated}，已上传 ${report.ops_flushed}`
+          conflicts.length > 0
+            ? `同步完成：已上传 ${report.ops_flushed}，有 ${conflicts.length} 份冲突副本。请选择保留本地、采用远端或两个都留。`
+            : `同步完成：目录 ${report.folders_updated}，笔记 ${report.notes_updated}，已上传 ${report.ops_flushed}`
         );
       }
-      if (!activeNoteId && nextNotes.length > 0) {
+      if (conflicts.length > 0) {
+        setFilter({ kind: "folder", path: "" });
+        setShowWelcome(false);
+        setActiveNoteId(conflicts[0].note_id);
+      } else if (!activeNoteId && nextNotes.length > 0) {
         setActiveNoteId(nextNotes[0].note_id);
       }
     } catch (err) {
@@ -728,6 +744,7 @@ export function App() {
     const nextSession = await loginAccount(payload);
     if (!nextSession.isOfflineDemo && isTauriEnv()) {
       await bootstrapConnectedSession(nextSession);
+      refreshSavedAccounts();
     } else {
       setSession(nextSession);
       setShowLogin(false);
@@ -797,23 +814,79 @@ export function App() {
     persistNoteMeta({ ...activeNote, folder_path: newFolderPath, dirty: true });
   };
 
-  const handleTogglePin = () => {
-    if (!activeNote) return;
-    const key = `${activeNote.kb_id}:${activeNote.note_id}`;
+  const noteIsPinned = (note: NoteItem) =>
+    Boolean(note.is_pinned) || pinnedKeys.has(`${note.kb_id}:${note.note_id}`);
+
+  const writeLocalPin = (key: string, pinned: boolean) => {
     setPinnedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      const updated = new Set(prev);
+      if (pinned) updated.add(key);
+      else updated.delete(key);
       try {
-        window.localStorage.setItem(
-          "wiznote_next_pinned_notes",
-          JSON.stringify(Array.from(next))
-        );
+        window.localStorage.setItem("wiznote_next_pinned_notes", JSON.stringify(Array.from(updated)));
       } catch {
         // ignore storage errors
       }
-      return next;
+      return updated;
     });
+  };
+
+  const handleTogglePin = () => {
+    if (!activeNote) return;
+    const key = `${activeNote.kb_id}:${activeNote.note_id}`;
+    const next = !noteIsPinned(activeNote);
+    if (isConnected) {
+      void setNotePinned(activeNote.kb_id, activeNote.note_id, next)
+        .then((saved) => {
+          if (!saved) return;
+          writeLocalPin(key, Boolean(saved.is_pinned));
+          setNotes((prev) =>
+            prev.map((n) =>
+              n.kb_id === saved.kb_id && n.note_id === saved.note_id ? { ...n, ...saved } : n
+            )
+          );
+        })
+        .catch((err) => setSyncMessage(`置顶失败：${String(err)}`));
+      return;
+    }
+    writeLocalPin(key, next);
+  };
+
+  const handleResolveConflict = (action: "keep_local" | "keep_remote" | "keep_both") => {
+    if (!activeNote?.conflict_of || !isConnected) return;
+    void resolveConflictRemote(activeNote.kb_id, activeNote.note_id, action)
+      .then(async (focused) => {
+        const loaded = await listNotes(activeNote.kb_id, true);
+        setNotes((prev) => [...prev.filter((n) => n.kb_id !== activeNote.kb_id), ...loaded]);
+        if (focused) {
+          setActiveNoteId(focused.note_id);
+          setActiveKbId(focused.kb_id);
+        }
+        setSyncMessage(
+          action === "keep_local" ? "已保留本地版本" : action === "keep_remote" ? "已采用远端版本" : "两份笔记都保留"
+        );
+      })
+      .catch((err) => setSyncMessage(`处理冲突失败：${String(err)}`));
+  };
+
+  const refreshSavedAccounts = () => {
+    if (!isTauriEnv()) return;
+    void listSavedAccounts().then(setSavedAccounts).catch(() => {});
+  };
+
+  const handleSwitchAccount = async (accountId: string) => {
+    const next = await switchSavedAccount(accountId);
+    setShowAccounts(false);
+    await bootstrapConnectedSession(next);
+    refreshSavedAccounts();
+  };
+
+  const handleRemoveSavedAccount = async (accountId: string) => {
+    await removeSavedAccount(accountId);
+    refreshSavedAccounts();
+    if (session.accountId === accountId) {
+      await handleLogout();
+    }
   };
 
   const handleRenameFolder = (oldPath: string, newPath: string) => {
@@ -1649,7 +1722,11 @@ export function App() {
             <button
               type="button"
               className="btn-account"
-              onClick={() => setShowLogin(true)}
+              onClick={() => {
+                refreshSavedAccounts();
+                if (session.isOfflineDemo) setShowLogin(true);
+                else setShowAccounts(true);
+              }}
             >
               {session.isOfflineDemo ? "登录" : "切换"}
             </button>
@@ -1778,7 +1855,7 @@ export function App() {
               }}
             >
               <div className="note-title">
-                {pinnedKeys.has(`${note.kb_id}:${note.note_id}`) && (
+                {(note.is_pinned || pinnedKeys.has(`${note.kb_id}:${note.note_id}`)) && (
                   <span className="badge-pin" title="已置顶">置顶</span>
                 )}
                 {note.title}
@@ -1899,11 +1976,11 @@ export function App() {
                 {activeNote && (
                   <button
                     type="button"
-                    className={`btn-account ${pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`) ? "active" : ""}`}
-                    title={pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`) ? "取消置顶" : "置顶笔记"}
+                    className={`btn-account ${activeNote && (activeNote.is_pinned || pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`)) ? "active" : ""}`}
+                    title={activeNote && (activeNote.is_pinned || pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`)) ? "取消置顶" : "置顶笔记"}
                     onClick={handleTogglePin}
                   >
-                    {pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`) ? "已置顶" : "置顶"}
+                    {activeNote && (activeNote.is_pinned || pinnedKeys.has(`${activeNote.kb_id}:${activeNote.note_id}`)) ? "已置顶" : "置顶"}
                   </button>
                 )}
                 {isConnected && (
@@ -2066,6 +2143,19 @@ export function App() {
                 <span>该笔记位于回收站中，当前为只读预览。</span>
                 {!activeKb.is_read_only && (
                   <button onClick={handleRestoreNote}>恢复到原目录</button>
+                )}
+              </div>
+            )}
+
+            {activeNote?.conflict_of && !activeNote.is_deleted && (
+              <div className="legacy-banner">
+                <span>这是冲突副本，原文已保留服务器版本。</span>
+                {!activeKb.is_read_only && isConnected && (
+                  <>
+                    <button type="button" onClick={() => handleResolveConflict("keep_local")}>保留本地</button>
+                    <button type="button" onClick={() => handleResolveConflict("keep_remote")}>采用远端</button>
+                    <button type="button" onClick={() => handleResolveConflict("keep_both")}>两个都留</button>
+                  </>
                 )}
               </div>
             )}
@@ -2380,6 +2470,50 @@ export function App() {
                     <span className="quick-open-path">{n.folder_path}</span>
                   </button>
                 ))}
+            </div>
+          </div>
+        </div>
+      )}
+      {showAccounts && (
+        <div className="modal-backdrop" onClick={() => setShowAccounts(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-title">切换账号</div>
+            <div className="account-switch-list">
+              {savedAccounts.map((account) => (
+                <div key={account.account_id} className="account-switch-row">
+                  <button
+                    type="button"
+                    className="btn-account"
+                    onClick={() => {
+                      void handleSwitchAccount(account.account_id).catch((err) =>
+                        setSyncMessage(`切换失败：${String(err)}`)
+                      );
+                    }}
+                  >
+                    {account.user_id} · {account.server_url}
+                    {account.account_id === session.accountId ? "（当前）" : ""}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-account"
+                    onClick={() => {
+                      void handleRemoveSavedAccount(account.account_id).catch((err) =>
+                        setSyncMessage(`移除账号失败：${String(err)}`)
+                      );
+                    }}
+                  >
+                    移除
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="modal-actions">
+              <button type="button" className="btn-account" onClick={() => { setShowAccounts(false); setShowLogin(true); }}>
+                登录其他账号
+              </button>
+              <button type="button" className="btn-account" onClick={() => setShowAccounts(false)}>
+                关闭
+              </button>
             </div>
           </div>
         </div>

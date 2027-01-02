@@ -48,10 +48,27 @@ interface WizApiService {
         @Body request: RenameCategoryRequest
     ): WizResponse<Any>
 
+    @DELETE
+    suspend fun deleteCategory(
+        @Url url: String,
+        @Query("category") category: String
+    ): WizResponse<Any>
+
     @GET
     suspend fun getTags(
         @Url url: String
     ): WizResponse<List<TagDto>>
+
+    @POST
+    suspend fun createTag(
+        @Url url: String,
+        @Body request: CreateTagRequest
+    ): WizResponse<TagDto>
+
+    @DELETE
+    suspend fun deleteTag(
+        @Url url: String
+    ): WizResponse<Any>
 
     @GET
     suspend fun getNotesByTag(

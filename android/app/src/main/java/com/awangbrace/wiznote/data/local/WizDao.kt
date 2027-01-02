@@ -107,6 +107,9 @@ interface WizDao {
     )
     suspend fun searchLocalNotes(query: String): List<NoteEntity>
 
+    @Query("SELECT * FROM notes WHERE kbGuid = :kbGuid OR (:includeLegacy = 1 AND kbGuid = '')")
+    suspend fun listNotesByKb(kbGuid: String, includeLegacy: Int): List<NoteEntity>
+
     @Query("SELECT * FROM notes WHERE docGuid = :docGuid LIMIT 1")
     suspend fun getNoteById(docGuid: String): NoteEntity?
 

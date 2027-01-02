@@ -12,10 +12,12 @@ import androidx.lifecycle.viewModelScope
 import com.awangbrace.wiznote.data.api.AttachmentDto
 import com.awangbrace.wiznote.data.api.HistoryVersionDto
 import com.awangbrace.wiznote.data.api.NoteConflictException
+import com.awangbrace.wiznote.data.nativecore.NativeConflictException
 import com.awangbrace.wiznote.data.api.WizHttpClientFactory
 import com.awangbrace.wiznote.data.local.FolderEntity
 import com.awangbrace.wiznote.data.local.GroupEntity
 import com.awangbrace.wiznote.data.local.TagEntity
+import com.awangbrace.wiznote.data.nativecore.NativeAlignment
 import com.awangbrace.wiznote.data.local.NoteEntity
 import com.awangbrace.wiznote.data.local.SavedAccount
 import com.awangbrace.wiznote.data.local.SessionStore
@@ -72,7 +74,9 @@ data class PendingConflict(
     val category: String,
     val content: String,
     val isMarkdown: Boolean,
-    val remoteModified: Long
+    val remoteModified: Long,
+    val nativeCopyId: String? = null,
+    val nativeCopyTitle: String? = null
 )
 
 data class WizUiState(
@@ -106,7 +110,11 @@ data class WizUiState(
     val isPendingOpsLoading: Boolean = false,
     val activeBacklinks: List<NoteEntity> = emptyList(),
     val resourceCacheFileCount: Long = 0L,
-    val resourceCacheBytes: Long = 0L
+    val resourceCacheBytes: Long = 0L,
+    val revisionPreviewTitle: String? = null,
+    val revisionPreview: String? = null,
+    val isRevisionLoading: Boolean = false,
+    val editorEpoch: Int = 0
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -486,14 +494,19 @@ class WizViewModel(
     fun toggleStar(note: NoteEntity) {
         viewModelScope.launch {
             val next = !note.isStarred
-            repository.toggleStar(note.docGuid, next)
-            _uiState.update { state ->
-                state.copy(
-                    activeNote = if (state.activeNote?.docGuid == note.docGuid) {
-                        state.activeNote.copy(isStarred = next)
-                    } else state.activeNote
-                )
-            }
+            runCatching { repository.toggleStar(note.docGuid, next) }
+                .onSuccess {
+                    _uiState.update { state ->
+                        state.copy(
+                            activeNote = if (state.activeNote?.docGuid == note.docGuid) {
+                                state.activeNote.copy(isStarred = next)
+                            } else state.activeNote
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = "星标失败: ${err.message}") }
+                }
         }
     }
 
@@ -604,6 +617,135 @@ class WizViewModel(
         }
     }
 
+    fun deleteFolder(category: String) {
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法删除文件夹") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+            runCatching { repository.deleteFolder(category, activeKbGuidFlow.value) }
+                .onSuccess {
+                    if (selectedCategoryFlow.value == category) {
+                        selectedCategoryFlow.value = null
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isSyncing = false,
+                            selectedCategory = selectedCategoryFlow.value,
+                            statusMessage = "已删除目录"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isSyncing = false, errorMessage = "删除目录失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun createTag(name: String) {
+        if (name.isBlank()) return
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法新建标签") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+            runCatching { repository.createTag(name, activeKbGuidFlow.value) }
+                .onSuccess {
+                    _uiState.update { it.copy(isSyncing = false, statusMessage = "已创建标签: ${name.trim()}") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isSyncing = false, errorMessage = "创建标签失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun deleteTag(tag: TagEntity) {
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法删除标签") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncing = true, errorMessage = null) }
+            runCatching { repository.deleteTag(tag.tagGuid, tag.kbGuid.ifBlank { activeKbGuidFlow.value }) }
+                .onSuccess {
+                    val filter = activeFilterFlow.value
+                    if (filter is NoteFilter.Tag && filter.tagGuid == tag.tagGuid) {
+                        activeFilterFlow.value = NoteFilter.All
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isSyncing = false,
+                            activeFilter = activeFilterFlow.value,
+                            statusMessage = "已删除标签: ${tag.name}"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isSyncing = false, errorMessage = "删除标签失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun convertActiveNoteToMarkdown() {
+        val note = _uiState.value.activeNote ?: return
+        if (!NativeAlignment.shouldOfferLegacyConvert(note.isMarkdown)) return
+        if (_uiState.value.activeGroupReadOnly) {
+            _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法创建副本") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.convertLegacyToMarkdownCopy(note.docGuid, note.kbGuid) }
+                .onSuccess { outcome ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            activeNote = outcome.note,
+                            statusMessage = if (outcome.queuedOffline) {
+                                "已离线创建 Markdown 副本，原文未改"
+                            } else {
+                                "已创建 Markdown 副本，原文未改"
+                            }
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoading = false, errorMessage = "转换失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun previewHistoryRevision(docGuid: String, item: HistoryVersionDto) {
+        val revId = NativeAlignment.revisionLookupId(item.version, item.revId) ?: run {
+            _uiState.update { it.copy(errorMessage = "这个历史版本没有可读取的编号") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRevisionLoading = true, revisionPreview = null, revisionPreviewTitle = null) }
+            runCatching { repository.fetchRevision(docGuid, revId, _uiState.value.activeNote?.kbGuid) }
+                .onSuccess { body ->
+                    _uiState.update {
+                        it.copy(
+                            isRevisionLoading = false,
+                            revisionPreviewTitle = body.title.ifBlank { "版本 $revId" },
+                            revisionPreview = body.body
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isRevisionLoading = false, errorMessage = "读取历史版本失败: ${err.message}") }
+                }
+        }
+    }
+
+    fun dismissRevisionPreview() {
+        _uiState.update {
+            it.copy(revisionPreview = null, revisionPreviewTitle = null, isRevisionLoading = false)
+        }
+    }
+
     fun moveNote(docGuid: String, targetCategory: String) {
         if (_uiState.value.activeGroupReadOnly) {
             _uiState.update { it.copy(errorMessage = "当前共享目录为只读权限，无法移动笔记") }
@@ -640,7 +782,7 @@ class WizViewModel(
         viewModelScope.launch {
             runCatching { repository.loadNoteDetail(note.docGuid, forceRefresh = true) }
                 .onSuccess { full ->
-                    _uiState.update { it.copy(activeNote = full, isLoading = false) }
+                    _uiState.update { it.copy(activeNote = full, isLoading = false, editorEpoch = it.editorEpoch + 1) }
                 }
                 .onFailure { err ->
                     _uiState.update {
@@ -758,23 +900,44 @@ class WizViewModel(
                     )
                 }
             }.onFailure { err ->
-                if (err is NoteConflictException) {
-                    _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            activeConflict = PendingConflict(
-                                docGuid = current.docGuid,
-                                title = title,
-                                category = category,
-                                content = content,
-                                isMarkdown = isMarkdown,
-                                remoteModified = err.remoteModified
+                when (err) {
+                    is NativeConflictException -> {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                editorEpoch = it.editorEpoch + 1,
+                                activeConflict = PendingConflict(
+                                    docGuid = err.originalDocGuid,
+                                    title = title,
+                                    category = category,
+                                    content = content,
+                                    isMarkdown = isMarkdown,
+                                    remoteModified = System.currentTimeMillis(),
+                                    nativeCopyId = err.copyDocGuid,
+                                    nativeCopyTitle = err.copyTitle
+                                )
                             )
-                        )
+                        }
                     }
-                } else {
-                    _uiState.update {
-                        it.copy(isLoading = false, errorMessage = "保存失败: ${err.message}")
+                    is NoteConflictException -> {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                activeConflict = PendingConflict(
+                                    docGuid = current.docGuid,
+                                    title = title,
+                                    category = category,
+                                    content = content,
+                                    isMarkdown = isMarkdown,
+                                    remoteModified = err.remoteModified
+                                )
+                            )
+                        }
+                    }
+                    else -> {
+                        _uiState.update {
+                            it.copy(isLoading = false, errorMessage = "保存失败: ${err.message}")
+                        }
                     }
                 }
             }
@@ -783,11 +946,19 @@ class WizViewModel(
 
     fun resolveConflictForceOverwrite() {
         val c = _uiState.value.activeConflict ?: return
+        if (c.nativeCopyId != null) {
+            resolveNativeConflict(c, "keep_local")
+            return
+        }
         saveActiveNote(c.title, c.category, c.content, c.isMarkdown, forceOverwrite = true)
     }
 
     fun resolveConflictSaveCopy() {
         val c = _uiState.value.activeConflict ?: return
+        if (c.nativeCopyId != null) {
+            resolveNativeConflict(c, "keep_both")
+            return
+        }
         val copyTitle = WizHtmlMarkdownConverter.formatConflictCopyTitle(c.title, c.isMarkdown)
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, activeConflict = null) }
@@ -798,6 +969,7 @@ class WizViewModel(
                     it.copy(
                         isLoading = false,
                         activeNote = outcome.note,
+                        editorEpoch = it.editorEpoch + 1,
                         statusMessage = "已另存为冲突副本：$copyTitle"
                     )
                 }
@@ -808,9 +980,80 @@ class WizViewModel(
     }
 
     fun resolveConflictReloadServer() {
+        val c = _uiState.value.activeConflict
+        if (c?.nativeCopyId != null) {
+            resolveNativeConflict(c, "keep_remote")
+            return
+        }
         val current = _uiState.value.activeNote ?: return
         _uiState.update { it.copy(activeConflict = null) }
         openNote(current)
+    }
+
+    private fun resolveNativeConflict(conflict: PendingConflict, action: String) {
+        val copyId = conflict.nativeCopyId ?: return
+        val kbGuid = _uiState.value.activeNote?.kbGuid?.ifBlank { null } ?: _uiState.value.activeKbGuid
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, activeConflict = null) }
+            runCatching { repository.resolveNativeConflict(kbGuid, copyId, action) }
+                .onSuccess { note ->
+                    val message = when (action) {
+                        "keep_local" -> "已用本地版本覆盖服务器"
+                        "keep_remote" -> "已采用服务器版本"
+                        else -> "两份笔记都保留"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            activeNote = note,
+                            editorEpoch = it.editorEpoch + 1,
+                            statusMessage = message
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (err is NativeConflictException) {
+                        val note = _uiState.value.activeNote
+                        val body = if (note?.isMarkdown == true) {
+                            note.markdownContent ?: conflict.content
+                        } else {
+                            note?.htmlContent ?: conflict.content
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                editorEpoch = it.editorEpoch + 1,
+                                activeConflict = PendingConflict(
+                                    docGuid = err.originalDocGuid,
+                                    title = note?.title ?: conflict.title,
+                                    category = note?.category ?: conflict.category,
+                                    content = body,
+                                    isMarkdown = note?.isMarkdown ?: conflict.isMarkdown,
+                                    remoteModified = System.currentTimeMillis(),
+                                    nativeCopyId = err.copyDocGuid,
+                                    nativeCopyTitle = err.copyTitle
+                                )
+                            )
+                        }
+                    } else {
+                        _uiState.update { it.copy(isLoading = false, errorMessage = "处理冲突失败: ${err.message}") }
+                    }
+                }
+        }
+    }
+
+    fun exportActiveKb(cacheDir: File, onReady: (File) -> Unit) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.exportKbZip(_uiState.value.activeKbGuid, cacheDir) }
+                .onSuccess { file ->
+                    _uiState.update { it.copy(isLoading = false, statusMessage = "已导出 ${file.name}") }
+                    onReady(file)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoading = false, errorMessage = "导出失败: ${err.message}") }
+                }
+        }
     }
 
     fun dismissConflict() {

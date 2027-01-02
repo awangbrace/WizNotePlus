@@ -1,0 +1,20 @@
+[package]
+name = "session-secret"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OS keyring storage for the WizNote Next desktop session token"
+
+[dependencies]
+keyring = { version = "3.6", default-features = false }
+
+[features]
+default = ["platform"]
+# Real OS stores. Desktop enables these. Unit tests use --no-default-features
+# plus an in-process store so they do not need D-Bus, Keychain, or WinCred.
+platform = [
+    "keyring/apple-native",
+    "keyring/windows-native",
+    "keyring/linux-native-sync-persistent",
+    "keyring/crypto-rust",
+]

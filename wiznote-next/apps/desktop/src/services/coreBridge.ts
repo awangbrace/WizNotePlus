@@ -35,6 +35,7 @@ export interface NoteItem {
   is_deleted?: boolean;
   dirty?: boolean;
   conflict_of?: string | null;
+  is_pinned?: boolean;
 }
 
 export interface SearchHit {
@@ -81,6 +82,23 @@ export interface FlushReport {
   failed: number;
   conflicts: number;
   skipped: number;
+  rekeyed?: { kb_id: string; from_note_id: string; to_note_id: string }[];
+  conflict_copies?: {
+    kb_id: string;
+    copy_note_id: string;
+    original_note_id: string;
+    title: string;
+  }[];
+}
+
+export interface SavedAccount {
+  account_id: string;
+  user_id: string;
+  server_url: string;
+  personal_kb_id: string;
+  personal_kb_server: string;
+  tls_ca_pem?: string | null;
+  trust_self_signed?: boolean;
 }
 
 export interface PendingOpRecord {
@@ -149,6 +167,7 @@ interface RawNoteRecord {
   is_deleted?: boolean;
   dirty?: boolean;
   conflict_of?: string | null;
+  is_pinned?: boolean;
 }
 
 function formatEpoch(ms?: number | null): string {
@@ -172,6 +191,7 @@ function toNoteItem(raw: RawNoteRecord): NoteItem {
     is_deleted: raw.is_deleted,
     dirty: raw.dirty,
     conflict_of: raw.conflict_of,
+    is_pinned: raw.is_pinned,
   };
 }
 
@@ -195,6 +215,44 @@ export async function getSavedSession(): Promise<SessionInfo | null> {
   if (!isTauriEnv()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<SessionInfo | null>("get_saved_session");
+}
+
+export async function listSavedAccounts(): Promise<SavedAccount[]> {
+  if (!isTauriEnv()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<SavedAccount[]>("list_saved_accounts");
+}
+
+export async function switchSavedAccount(accountId: string): Promise<SessionInfo> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<SessionInfo>("switch_account", { accountId });
+}
+
+export async function removeSavedAccount(accountId: string): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("remove_saved_account", { accountId });
+}
+
+export async function setNotePinned(kbId: string, noteId: string, pinned: boolean): Promise<NoteItem | null> {
+  if (!isTauriEnv()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  const raw = await invoke<RawNoteRecord>("set_note_pinned", { kbId, noteId, pinned });
+  return toNoteItem(raw);
+}
+
+export async function resolveConflictRemote(
+  kbId: string,
+  copyNoteId: string,
+  action: "keep_local" | "keep_remote" | "keep_both"
+): Promise<NoteItem | null> {
+  if (!isTauriEnv()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  const raw = await invoke<RawNoteRecord>("resolve_conflict", {
+    kbId,
+    copyNoteId,
+    action,
+  });
+  return toNoteItem(raw);
 }
 
 export async function logoutAccount(): Promise<void> {

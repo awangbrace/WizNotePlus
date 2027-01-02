@@ -1,5 +1,10 @@
 package com.awangbrace.wiznote.ui.home
 
+import android.content.Intent
+import android.widget.Toast
+import java.io.File
+import androidx.core.content.FileProvider
+
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -88,6 +94,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.awangbrace.wiznote.data.local.FolderEntity
 import com.awangbrace.wiznote.data.local.NoteEntity
+import com.awangbrace.wiznote.data.local.TagEntity
+import com.awangbrace.wiznote.data.nativecore.NativeAlignment
 import com.awangbrace.wiznote.data.repository.SharedImagePayload
 import com.awangbrace.wiznote.ui.viewmodel.NoteFilter
 import com.awangbrace.wiznote.ui.viewmodel.NoteSortOrder
@@ -186,6 +194,7 @@ fun HomeScreen(
     val groups by viewModel.groups.collectAsState()
     val notes by viewModel.notes.collectAsState()
     val pendingUploadCount by viewModel.pendingUploadCount.collectAsState()
+    val context = LocalContext.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
@@ -195,9 +204,13 @@ fun HomeScreen(
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var createFolderParent by remember { mutableStateOf("/") }
     var renameTargetFolder by remember { mutableStateOf<FolderTreeNode?>(null) }
+    var deleteTargetFolder by remember { mutableStateOf<FolderTreeNode?>(null) }
     var transferTargetFolder by remember { mutableStateOf<FolderTreeNode?>(null) }
     var moveTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
     var deleteTargetNote by remember { mutableStateOf<NoteEntity?>(null) }
+    var showCreateTagDialog by remember { mutableStateOf(false) }
+    var newTagName by remember { mutableStateOf("") }
+    var deleteTargetTag by remember { mutableStateOf<TagEntity?>(null) }
     var showTrashDialog by remember { mutableStateOf(false) }
     var showPendingOpsDialog by remember { mutableStateOf(false) }
 
@@ -388,15 +401,23 @@ fun HomeScreen(
                         }
                         items(tags, key = { "tag_${it.tagGuid}" }) { tag ->
                             val selected = (uiState.activeFilter as? NoteFilter.Tag)?.tagGuid == tag.tagGuid
-                            NavigationDrawerItem(
-                                icon = { Icon(Icons.Default.Label, null, modifier = Modifier.size(18.dp)) },
-                                label = { Text(tag.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                selected = selected,
-                                onClick = {
-                                    viewModel.selectTag(tag)
-                                    scope.launch { drawerState.close() }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                NavigationDrawerItem(
+                                    icon = { Icon(Icons.Default.Label, null, modifier = Modifier.size(18.dp)) },
+                                    label = { Text(tag.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    selected = selected,
+                                    onClick = {
+                                        viewModel.selectTag(tag)
+                                        scope.launch { drawerState.close() }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (!uiState.activeGroupReadOnly) {
+                                    IconButton(onClick = { deleteTargetTag = tag }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "删除标签", modifier = Modifier.size(18.dp))
+                                    }
                                 }
-                            )
+                            }
                         }
                     }
                 }
@@ -438,6 +459,43 @@ fun HomeScreen(
                         showCreateFolderDialog = true
                     },
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                )
+                if (!uiState.activeGroupReadOnly) NavigationDrawerItem(
+                    icon = { Icon(Icons.Default.Label, null) },
+                    label = { Text("新建标签") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        showCreateTagDialog = true
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                )
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Default.Share, null) },
+                    label = { Text("导出当前库") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+                        viewModel.exportActiveKb(exportDir) { file ->
+                            runCatching {
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    file
+                                )
+                                val send = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/zip"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(send, "导出知识库"))
+                            }.onFailure {
+                                Toast.makeText(context, "无法分享导出文件: ${it.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
                 )
                 NavigationDrawerItem(
                     icon = { Icon(Icons.Default.Settings, null) },
@@ -657,9 +715,81 @@ fun HomeScreen(
                 renameTargetFolder = null
                 transferTargetFolder = target
             },
+            onDeleteFolder = if (NativeAlignment.canDeleteFolder(target.path) && !uiState.activeGroupReadOnly) {
+                {
+                    renameTargetFolder = null
+                    deleteTargetFolder = target
+                }
+            } else {
+                null
+            },
             onConfirmRename = { newName ->
                 renameTargetFolder = null
                 viewModel.renameFolder(target.path, newName)
+            }
+        )
+    }
+
+    deleteTargetFolder?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { deleteTargetFolder = null },
+            title = { Text("删除目录「${folder.name}」？") },
+            text = { Text("目录会从知识库移除。其中的笔记不会被直接删除，之后可以在全部笔记里找到。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTargetFolder = null
+                    viewModel.deleteFolder(folder.path)
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargetFolder = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showCreateTagDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateTagDialog = false },
+            title = { Text("新建标签") },
+            text = {
+                OutlinedTextField(
+                    value = newTagName,
+                    onValueChange = { newTagName = it },
+                    label = { Text("标签名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = newTagName
+                        newTagName = ""
+                        showCreateTagDialog = false
+                        viewModel.createTag(name)
+                    },
+                    enabled = newTagName.isNotBlank()
+                ) { Text("创建") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateTagDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    deleteTargetTag?.let { tag ->
+        AlertDialog(
+            onDismissRequest = { deleteTargetTag = null },
+            title = { Text("删除标签「${tag.name}」？") },
+            text = { Text("只删除标签本身，笔记会保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTargetTag = null
+                    viewModel.deleteTag(tag)
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargetTag = null }) { Text("取消") }
             }
         )
     }
@@ -1182,6 +1312,7 @@ private fun RenameFolderDialog(
     onDismiss: () -> Unit,
     onCreateSubfolder: () -> Unit,
     onTransferToAccount: () -> Unit,
+    onDeleteFolder: (() -> Unit)? = null,
     onConfirmRename: (String) -> Unit
 ) {
     var newName by remember { mutableStateOf(node.name) }
@@ -1206,6 +1337,13 @@ private fun RenameFolderDialog(
                     Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("复制 / 移动到其他账号...")
+                }
+                if (onDeleteFolder != null) {
+                    TextButton(onClick = onDeleteFolder) {
+                        Icon(Icons.Default.Delete, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("删除此目录", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         },

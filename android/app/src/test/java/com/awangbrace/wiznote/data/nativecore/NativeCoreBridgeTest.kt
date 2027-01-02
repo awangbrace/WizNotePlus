@@ -3,6 +3,7 @@ package com.awangbrace.wiznote.data.nativecore
 import com.google.gson.reflect.TypeToken
 import com.awangbrace.wiznote.data.local.NoteEntity
 import com.awangbrace.wiznote.ui.viewmodel.WizViewModel
+import com.awangbrace.wiznote.domain.KbMarkdownZip
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -73,6 +74,35 @@ class NativeCoreBridgeTest {
     }
 
     @Test
+    fun parseEnvelope_decodesFlushRekeyAndConflict() {
+        val json = """
+            {
+              "ok": true,
+              "data": {
+                "succeeded": 1,
+                "failed": 0,
+                "conflicts": 1,
+                "skipped": 0,
+                "rekeyed": [{"kb_id":"kb","from_note_id":"local-a","to_note_id":"srv-a"}],
+                "conflict_copies": [{"kb_id":"kb","copy_note_id":"copy-1","original_note_id":"doc-1","title":"Note（冲突副本）"}]
+              }
+            }
+        """.trimIndent()
+        val report: NativeFlushReport = NativeNoteCore.parseEnvelope(json, NativeFlushReport::class.java)
+        assertEquals("srv-a", report.rekeyed.orEmpty().first().toNoteId)
+        assertEquals("doc-1", report.conflictCopies.orEmpty().first().originalNoteId)
+    }
+
+    @Test
+    fun zipEntryPath_disambiguatesSameTitle() {
+        val used = mutableSetOf<String>()
+        val first = KbMarkdownZip.entryPath("/Docs/", "同名.md", "aaaaaa111", true, used)
+        val second = KbMarkdownZip.entryPath("/Docs/", "同名.md", "bbbbbb222", true, used)
+        assertEquals("Docs/同名.md", first)
+        assertEquals("Docs/同名-bbbbbb.md", second)
+    }
+
+    @Test
     fun adapter_normalizesFolderPathsBetweenCoreAndAndroid() {
         assertEquals("/", NativeCoreRepositoryAdapter.toAndroidCategory("/"))
         assertEquals("/Docs/Sub/", NativeCoreRepositoryAdapter.toAndroidCategory("/Docs/Sub"))
@@ -129,6 +159,21 @@ class NativeCoreBridgeTest {
         assertEquals(7, info.expireDays)
     }
 
+    @Test
+    fun alignment_folderTagRevisionAndLegacyConvertRules() {
+        assertEquals("/Docs/Renamed", NativeAlignment.renamedFolderCorePath("/Docs/Old/", "Renamed"))
+        assertEquals("/Renamed", NativeAlignment.renamedFolderCorePath("/Old", "Renamed"))
+        assertFalse(NativeAlignment.canDeleteFolder("/"))
+        assertTrue(NativeAlignment.canDeleteFolder("/Docs/"))
+        assertEquals("规格（Markdown 副本）", NativeAlignment.markdownCopyTitle("规格"))
+        assertEquals("规格（Markdown 副本）", NativeAlignment.markdownCopyTitle("规格（Markdown 副本）"))
+        assertFalse(NativeAlignment.shouldOfferLegacyConvert(isMarkdown = true))
+        assertTrue(NativeAlignment.shouldOfferLegacyConvert(isMarkdown = false))
+        assertEquals("12", NativeAlignment.revisionLookupId(12L, "deadbeef"))
+        assertEquals("rev-uuid", NativeAlignment.revisionLookupId(0L, "rev-uuid"))
+        assertEquals(null, NativeAlignment.revisionLookupId(0L, "  "))
+    }
+
 
     @Test
     fun parsePendingOpsEnvelope() {
@@ -168,7 +213,8 @@ class NativeCoreBridgeTest {
             markdownContent = "# 架构设计",
             created = 1L,
             modified = 10L,
-            isMarkdown = true
+            isMarkdown = true,
+            lastSyncedAt = 0L
         )
         val linker1 = target.copy(docGuid = "d-1", title = "日报.md", markdownContent = "参考 [[架构设计]] 实现", modified = 20L)
         val linker2 = target.copy(docGuid = "d-2", title = "周报.md", markdownContent = "详见 [[架构设计|总览]]", modified = 30L)

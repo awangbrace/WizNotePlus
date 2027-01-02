@@ -12,11 +12,73 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::{Manager, State};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedSession {
-    session: note_core::models::Session,
-    tls_ca_pem: Option<String>,
+fn write_private_file(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    let tmp_file = path.with_extension("json.tmp");
+    std::fs::write(&tmp_file, contents).map_err(|err| format!("failed to write temp session file: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        if let Err(err) = std::fs::set_permissions(&tmp_file, perms) {
+            eprintln!("failed to restrict session.json permissions: {err}");
+        }
+    }
+    std::fs::rename(&tmp_file, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_file);
+        format!("failed to atomically replace session.json: {err}")
+    })
+}
+
+fn persist_session_file(
+    path: &std::path::Path,
+    session: &note_core::models::Session,
+    tls_ca_pem: Option<&str>,
     trust_self_signed: bool,
+) -> Result<(), String> {
+    if !session.token.is_empty() {
+        session_secret::store_token(&session.account_id, &session.token)?;
+    }
+    let json = note_core::session_file::encode_disk_session(session, tls_ca_pem, trust_self_signed)
+        .map_err(|err| format!("failed to serialize session.json: {err}"))?;
+    write_private_file(path, &json)
+}
+
+fn read_accounts(path: &std::path::Path) -> Vec<note_core::session_file::SavedAccount> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    note_core::session_file::decode_account_index(&raw).unwrap_or_default()
+}
+
+fn write_accounts(
+    path: &std::path::Path,
+    accounts: &[note_core::session_file::SavedAccount],
+) -> Result<(), String> {
+    let json = note_core::session_file::encode_account_index(accounts)
+        .map_err(|err| format!("failed to serialize accounts.json: {err}"))?;
+    write_private_file(path, &json)
+}
+
+fn remember_account(
+    path: &std::path::Path,
+    session: &note_core::models::Session,
+    tls_ca_pem: Option<&str>,
+    trust_self_signed: bool,
+) -> Result<(), String> {
+    let mut accounts = read_accounts(path);
+    note_core::session_file::upsert_saved_account(
+        &mut accounts,
+        note_core::session_file::SavedAccount {
+            account_id: session.account_id.clone(),
+            user_id: session.user_id.clone(),
+            server_url: session.server_url.clone(),
+            personal_kb_id: session.personal_kb_id.clone(),
+            personal_kb_server: session.personal_kb_server.clone(),
+            tls_ca_pem: tls_ca_pem.map(|s| s.to_string()),
+            trust_self_signed,
+        },
+    );
+    write_accounts(path, &accounts)
 }
 
 #[derive(Debug, Serialize)]
@@ -31,6 +93,7 @@ struct AppState {
     core: NoteCoreFacade,
     adapter: Arc<WizServerAdapter>,
     session_file: std::path::PathBuf,
+    accounts_file: std::path::PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,34 +159,11 @@ async fn login(state: State<'_, AppState>, req: LoginPayload) -> Result<SessionI
         })
         .await
         .map_err(|e| e.to_string())?;
-    // Persist session token & TLS preference (never password) so restarts stay signed in.
-    // TODO: migrate token storage to OS credential manager (`keyring`) once added to Cargo.lock.
-    let persisted = PersistedSession {
-        session: session.clone(),
-        tls_ca_pem,
-        trust_self_signed,
-    };
-    match serde_json::to_string_pretty(&persisted) {
-        Ok(json) => {
-            let tmp_file = state.session_file.with_extension("json.tmp");
-            if let Err(err) = std::fs::write(&tmp_file, json) {
-                eprintln!("failed to write temp session file: {err}");
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = std::fs::Permissions::from_mode(0o600);
-                    if let Err(err) = std::fs::set_permissions(&tmp_file, perms) {
-                        eprintln!("failed to restrict session.json permissions: {err}");
-                    }
-                }
-                if let Err(err) = std::fs::rename(&tmp_file, &state.session_file) {
-                    eprintln!("failed to atomically replace session.json: {err}");
-                    let _ = std::fs::remove_file(&tmp_file);
-                }
-            }
-        }
-        Err(err) => eprintln!("failed to serialize session.json: {err}"),
+    if let Err(err) = persist_session_file(&state.session_file, &session, tls_ca_pem.as_deref(), trust_self_signed) {
+        eprintln!("failed to persist session: {err}");
+    }
+    if let Err(err) = remember_account(&state.accounts_file, &session, tls_ca_pem.as_deref(), trust_self_signed) {
+        eprintln!("failed to remember account: {err}");
     }
     Ok(SessionInfo {
         account_id: session.account_id,
@@ -454,6 +494,92 @@ async fn revoke_share_link(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn list_saved_accounts(state: State<'_, AppState>) -> Vec<note_core::session_file::SavedAccount> {
+    read_accounts(&state.accounts_file)
+}
+
+#[tauri::command]
+fn switch_account(state: State<'_, AppState>, account_id: String) -> Result<SessionInfo, String> {
+    let saved = read_accounts(&state.accounts_file)
+        .into_iter()
+        .find(|account| account.account_id == account_id)
+        .ok_or_else(|| "saved account not found".to_string())?;
+    let token = session_secret::load_token(&saved.account_id)?
+        .ok_or_else(|| "该账号需要重新登录".to_string())?;
+    state
+        .adapter
+        .configure_tls(saved.tls_ca_pem.as_deref(), saved.trust_self_signed)
+        .map_err(|err| err.to_string())?;
+    let session = note_core::models::Session {
+        account_id: saved.account_id.clone(),
+        user_id: saved.user_id.clone(),
+        server_url: saved.server_url.clone(),
+        personal_kb_id: saved.personal_kb_id.clone(),
+        personal_kb_server: saved.personal_kb_server.clone(),
+        token,
+    };
+    persist_session_file(
+        &state.session_file,
+        &session,
+        saved.tls_ca_pem.as_deref(),
+        saved.trust_self_signed,
+    )?;
+    state.core.restore_session(session);
+    Ok(SessionInfo {
+        account_id: saved.account_id,
+        server_url: saved.server_url,
+        user_id: saved.user_id,
+        is_offline_demo: false,
+    })
+}
+
+#[tauri::command]
+fn remove_saved_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
+    let mut accounts = read_accounts(&state.accounts_file);
+    accounts.retain(|account| account.account_id != account_id);
+    write_accounts(&state.accounts_file, &accounts)?;
+    if let Err(err) = session_secret::delete_token(&account_id) {
+        eprintln!("failed to delete saved account token: {err}");
+    }
+    if state
+        .core
+        .current_session()
+        .map(|session| session.account_id == account_id)
+        .unwrap_or(false)
+    {
+        state.core.logout();
+        let _ = std::fs::remove_file(&state.session_file);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_note_pinned(
+    state: State<'_, AppState>,
+    kb_id: String,
+    note_id: String,
+    pinned: bool,
+) -> Result<NoteRecord, String> {
+    state
+        .core
+        .set_note_pinned(&kb_id, &note_id, pinned)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn resolve_conflict(
+    state: State<'_, AppState>,
+    kb_id: String,
+    copy_note_id: String,
+    action: String,
+) -> Result<NoteRecord, String> {
+    state
+        .core
+        .resolve_conflict(&kb_id, &copy_note_id, &action)
+        .map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -466,20 +592,59 @@ fn main() {
             };
             let db_path = data_dir.join("wiznote-next.db");
             let session_file = data_dir.join("session.json");
+            let accounts_file = data_dir.join("accounts.json");
             let store = LocalStore::open(db_path).expect("failed to open sqlite db");
             let adapter =
                 Arc::new(WizServerAdapter::new(None).expect("failed to init WizServerAdapter"));
             let core = NoteCoreFacade::new(store, adapter.clone());
             if let Ok(raw) = std::fs::read_to_string(&session_file) {
-                match serde_json::from_str::<PersistedSession>(&raw) {
-                    Ok(persisted) => {
-                        if let Err(err) = adapter.configure_tls(
-                            persisted.tls_ca_pem.as_deref(),
-                            persisted.trust_self_signed,
-                        ) {
-                            eprintln!("failed to restore TLS config: {err}");
+                match note_core::session_file::decode_disk_session(&raw) {
+                    Ok(loaded) => {
+                        let token = match loaded.legacy_token {
+                            Some(token) => {
+                                if let Err(err) = session_secret::store_token(&loaded.session.account_id, &token) {
+                                    eprintln!("failed to migrate session token into keyring: {err}");
+                                } else if let Err(err) = persist_session_file(
+                                    &session_file,
+                                    &loaded.session,
+                                    loaded.tls_ca_pem.as_deref(),
+                                    loaded.trust_self_signed,
+                                ) {
+                                    eprintln!("failed to rewrite session.json without token: {err}");
+                                }
+                                token
+                            }
+                            None => match session_secret::load_token(&loaded.session.account_id) {
+                                Ok(Some(token)) => token,
+                                Ok(None) => {
+                                    eprintln!("saved session has no keyring token; login required");
+                                    String::new()
+                                }
+                                Err(err) => {
+                                    eprintln!("failed to read session token from keyring: {err}");
+                                    String::new()
+                                }
+                            },
+                        };
+                        if !token.is_empty() {
+                            if let Err(err) = adapter.configure_tls(
+                                loaded.tls_ca_pem.as_deref(),
+                                loaded.trust_self_signed,
+                            ) {
+                                eprintln!("failed to restore TLS config: {err}");
+                            }
+                            let mut session = loaded.session;
+                            session.token = token;
+                            if let Err(err) = remember_account(
+                                &accounts_file,
+                                &session,
+                                loaded.tls_ca_pem.as_deref(),
+                                loaded.trust_self_signed,
+                            ) {
+                                eprintln!("failed to remember restored account: {err}");
+                            }
+                            core.restore_session(session);
                         }
-                        core.restore_session(persisted.session);
                     }
                     Err(err) => {
                         eprintln!("corrupt session.json ignored and removed: {err}");
@@ -491,12 +656,16 @@ fn main() {
                 core,
                 adapter,
                 session_file,
+                accounts_file,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_app_version,
             get_saved_session,
+            list_saved_accounts,
+            switch_account,
+            remove_saved_account,
             logout,
             login,
             get_capabilities,
@@ -530,7 +699,9 @@ fn main() {
             resource_cache_stats,
             clear_resource_cache,
             create_share_link,
-            revoke_share_link
+            revoke_share_link,
+            set_note_pinned,
+            resolve_conflict
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

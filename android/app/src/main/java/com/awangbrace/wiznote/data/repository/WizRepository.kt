@@ -2,6 +2,7 @@ package com.awangbrace.wiznote.data.repository
 
 import com.awangbrace.wiznote.data.api.AttachmentDto
 import com.awangbrace.wiznote.data.api.CreateCategoryRequest
+import com.awangbrace.wiznote.data.api.CreateTagRequest
 import com.awangbrace.wiznote.data.api.HistoryVersionDto
 import com.awangbrace.wiznote.data.api.CreateNoteRequest
 import com.awangbrace.wiznote.data.api.LoginRequest
@@ -22,12 +23,16 @@ import com.awangbrace.wiznote.data.local.TagEntity
 import com.awangbrace.wiznote.data.local.NoteEntity
 import com.awangbrace.wiznote.data.local.SessionStore
 import com.awangbrace.wiznote.data.local.WizDao
+import com.awangbrace.wiznote.data.nativecore.NativeAlignment
 import com.awangbrace.wiznote.data.nativecore.NativeCoreRepositoryAdapter
 import com.awangbrace.wiznote.data.nativecore.NativeNoteRecord
 import com.awangbrace.wiznote.data.nativecore.NativePendingOp
+import com.awangbrace.wiznote.data.nativecore.NativeRemoteNoteBody
 import com.awangbrace.wiznote.data.nativecore.NativeResourceCacheStats
 import com.awangbrace.wiznote.data.nativecore.NativeShareLinkInfo
 import com.awangbrace.wiznote.domain.ClippedArticle
+import com.awangbrace.wiznote.domain.KbMarkdownZip
+import com.awangbrace.wiznote.domain.KbZipNote
 import com.awangbrace.wiznote.domain.WebArticleClipper
 import com.awangbrace.wiznote.domain.WizHtmlMarkdownConverter
 import kotlinx.coroutines.Dispatchers
@@ -169,7 +174,63 @@ class WizRepository(
     }
 
     suspend fun toggleStar(docGuid: String, starred: Boolean) = withContext(Dispatchers.IO) {
-        dao.setNoteStarred(docGuid, starred)
+        val existing = dao.getNoteById(docGuid)
+        val kbGuid = effectiveKbGuid(existing?.kbGuid)
+        if (nativeAdapter.isAvailable && kbGuid.isNotBlank()) {
+            nativeAdapter.setPinned(docGuid, kbGuid, starred)
+        } else {
+            dao.setNoteStarred(docGuid, starred)
+        }
+    }
+
+    suspend fun resolveNativeConflict(kbGuid: String, copyNoteId: String, action: String): NoteEntity =
+        withContext(Dispatchers.IO) {
+            nativeAdapter.resolveConflict(kbGuid, copyNoteId, action)
+        }
+
+    suspend fun exportKbZip(targetKbGuid: String?, destDir: File): File = withContext(Dispatchers.IO) {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        val includeLegacy = includeLegacyFlag(kbGuid)
+        val zipNotes = if (nativeAdapter.isAvailable && kbGuid.isNotBlank()) {
+            nativeAdapter.listNotesForExport(kbGuid)
+                .filter { !it.isDeleted }
+                .map { rec ->
+                    val markdown = rec.format.equals("md", ignoreCase = true)
+                    KbZipNote(
+                        folderPath = rec.folderPath,
+                        title = rec.title,
+                        noteId = rec.noteId,
+                        markdown = markdown,
+                        body = rec.body
+                    )
+                }
+        } else {
+            dao.listNotesByKb(kbGuid, includeLegacy).map { note ->
+                val body = if (note.isMarkdown) {
+                    note.markdownContent ?: note.htmlContent.orEmpty()
+                } else {
+                    note.htmlContent.orEmpty()
+                }
+                KbZipNote(
+                    folderPath = note.category,
+                    title = note.title,
+                    noteId = note.docGuid,
+                    markdown = note.isMarkdown,
+                    body = body
+                )
+            }
+        }
+        val manifest = buildString {
+            append("{\n  \"kbGuid\": \"")
+            append(kbGuid.replace("\"", ""))
+            append("\",\n  \"noteCount\": ")
+            append(zipNotes.size)
+            append("\n}\n")
+        }
+        destDir.mkdirs()
+        val out = File(destDir, "wiznote-export-$kbGuid.zip")
+        KbMarkdownZip.write(out, zipNotes, manifest)
+        out
     }
 
     suspend fun login(
@@ -521,6 +582,77 @@ class WizRepository(
         }
         syncFoldersAndNotes(null, kbGuid)
     }
+
+    suspend fun deleteFolder(category: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        if (!NativeAlignment.canDeleteFolder(category)) {
+            throw IllegalArgumentException("不能删除根目录")
+        }
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.deleteFolder(category, kbGuid)
+            return@withContext
+        }
+        val kbBase = resolveKbBase(kbGuid)
+        withAutoReauthNullable {
+            httpFactory.getApiService().deleteCategory(
+                url = "$kbBase/ks/category/delete/$kbGuid",
+                category = NativeAlignment.toAndroidCategory(category)
+            )
+        }
+        syncFoldersAndNotes(null, kbGuid)
+    }
+
+    suspend fun createTag(name: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) throw IllegalArgumentException("标签名不能为空")
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.createTag(trimmed, kbGuid)
+            return@withContext
+        }
+        val kbBase = resolveKbBase(kbGuid)
+        withAutoReauth {
+            httpFactory.getApiService().createTag(
+                url = "$kbBase/ks/tag/create/$kbGuid",
+                request = CreateTagRequest(name = trimmed)
+            )
+        }
+        syncFoldersAndNotes(null, kbGuid)
+    }
+
+    suspend fun deleteTag(tagGuid: String, targetKbGuid: String? = null) = withContext(Dispatchers.IO) {
+        val kbGuid = effectiveKbGuid(targetKbGuid)
+        if (nativeAdapter.isAvailable) {
+            nativeAdapter.deleteTag(tagGuid, kbGuid)
+            return@withContext
+        }
+        val kbBase = resolveKbBase(kbGuid)
+        withAutoReauthNullable {
+            httpFactory.getApiService().deleteTag("$kbBase/ks/tag/delete/$kbGuid/$tagGuid")
+        }
+        syncFoldersAndNotes(null, kbGuid)
+    }
+
+    suspend fun convertLegacyToMarkdownCopy(docGuid: String, targetKbGuid: String? = null): SaveOutcome =
+        withContext(Dispatchers.IO) {
+            val existing = dao.getNoteById(docGuid) ?: throw IllegalArgumentException("笔记不存在")
+            if (!NativeAlignment.shouldOfferLegacyConvert(existing.isMarkdown)) {
+                throw IllegalArgumentException("这篇已经是 Markdown")
+            }
+            val kbGuid = effectiveKbGuid(targetKbGuid ?: existing.kbGuid)
+            if (nativeAdapter.isAvailable) {
+                return@withContext nativeAdapter.convertLegacyToMarkdownCopy(docGuid, kbGuid)
+            }
+            val html = existing.htmlContent.orEmpty()
+            val markdown = WizHtmlMarkdownConverter.extractMarkdownFromWizHtml(html).ifBlank { html }
+            createNote(
+                title = NativeAlignment.markdownCopyTitle(existing.title),
+                category = existing.category,
+                bodyText = markdown,
+                asMarkdown = true,
+                targetKbGuid = kbGuid
+            )
+        }
 
     suspend fun loadNoteDetail(
         docGuid: String,
@@ -1059,15 +1191,24 @@ class WizRepository(
         withContext(Dispatchers.IO) {
             val existing = dao.getNoteById(docGuid)
             val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+            val safeName = att.name.ifBlank { "${att.attGuid}.bin" }.replace("/", "_")
+            val attDir = File(cacheDir, "attachments").apply { mkdirs() }
+            val outFile = File(attDir, safeName)
+            if (nativeAdapter.isAvailable && att.name.isNotBlank()) {
+                val bytes = runCatching {
+                    nativeAdapter.downloadResourceBytes(docGuid, att.name, kbGuid)
+                }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    outFile.writeBytes(bytes)
+                    return@withContext outFile
+                }
+            }
             val kbBase = resolveKbBase(kbGuid)
             val body = httpFactory.getApiService().downloadObject(
                 url = "$kbBase/ks/object/download/$kbGuid/$docGuid",
                 objType = "attachment",
                 objId = att.attGuid
             )
-            val attDir = File(cacheDir, "attachments").apply { mkdirs() }
-            val safeName = att.name.ifBlank { "${att.attGuid}.bin" }.replace("/", "_")
-            val outFile = File(attDir, safeName)
             body.byteStream().use { input ->
                 outFile.outputStream().use { output -> input.copyTo(output) }
             }
@@ -1091,6 +1232,42 @@ class WizRepository(
             }
         }.getOrDefault(emptyList())
     }
+
+    suspend fun fetchRevision(docGuid: String, revId: String, targetKbGuid: String? = null): NativeRemoteNoteBody =
+        withContext(Dispatchers.IO) {
+            val existing = dao.getNoteById(docGuid)
+            val kbGuid = effectiveKbGuid(targetKbGuid ?: existing?.kbGuid)
+            if (nativeAdapter.isAvailable) {
+                return@withContext nativeAdapter.fetchRevisionBody(docGuid, revId, kbGuid)
+            }
+            val kbBase = resolveKbBase(kbGuid)
+            val downloaded = withAutoReauthDownload {
+                httpFactory.getApiService().downloadNote(
+                    url = "$kbBase/ks/note/version/download/$kbGuid/$docGuid/$revId",
+                    downloadInfo = 1,
+                    downloadData = 1
+                )
+            }
+            val info = downloaded.info
+            val title = info?.title.orEmpty()
+            val html = downloaded.html.orEmpty()
+            val isMd = WizHtmlMarkdownConverter.isMarkdownTitle(title)
+            val body = if (isMd) {
+                WizHtmlMarkdownConverter.extractMarkdownFromWizHtml(html).ifBlank { html }
+            } else {
+                html
+            }
+            NativeRemoteNoteBody(
+                kbId = kbGuid,
+                noteId = docGuid,
+                title = title,
+                folderPath = info?.category ?: existing?.category ?: "/",
+                format = if (isMd) "md" else "html_legacy",
+                body = body,
+                remoteVersion = info?.dataModified ?: 0L,
+                updatedAt = info?.modified ?: 0L
+            )
+        }
 
     suspend fun createShareLink(
         docGuid: String,
