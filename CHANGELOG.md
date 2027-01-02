@@ -3,6 +3,13 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
 仓库唯一版本真源为根目录 [`VERSION`](VERSION)，发布标签格式为 `v<MAJOR>.<MINOR>.<PATCH>`（预发布为 `v<MAJOR>.<MINOR>.<PATCH>-<label>.<N>`）。
 
+## [2.14.1] - 2027-01-02
+
+### Fixed
+- **全端解包经典 WizNote `<div>`/`<p>` Markdown HTML 壳**（同步发布 `WizNote Next PC next-v0.1.1`）：
+  - Rust `note-core`（`WizServerAdapter::looks_like_wiz_html` / `unwrap_md_html`）、Desktop Next PC（`extractWizMarkdownIfHtml` / `coreBridge.ts`）与 Android 端（`WizHtmlMarkdownConverter` / `NoteEditorScreen` / `NativeCoreRepositoryAdapter`）统一识别并解包无外层 `<html>`/`<body>` 或嵌套在 `<pre>` 内的逐行 `<div>`/`<p>` HTML 壳片段。
+  - 保留普通 Markdown 中途出现的 HTML 标签（如 `# Plain Markdown\n<div>later</div>`）不被误判，并补充 Rust 与 Android 单元测试。
+
 ## [2.14.0] - 2027-01-02
 
 ### Added
