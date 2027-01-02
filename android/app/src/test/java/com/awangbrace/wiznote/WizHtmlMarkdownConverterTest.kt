@@ -121,6 +121,26 @@ class WizHtmlMarkdownConverterTest {
     }
 
     @Test
+    fun unwrapsWizDivShellWithoutOuterHtmlDocument() {
+        val shell = "<div># case fail 跟踪</div><div>台账</div><div><br></div><div>- 还红</div>"
+        assertTrue(WizHtmlMarkdownConverter.looksLikeWizMarkdownShell(shell))
+        assertEquals(
+            "# case fail 跟踪\n台账\n\n- 还红",
+            WizHtmlMarkdownConverter.normalizeMarkdownSource(shell)
+        )
+        val later = "# Plain Markdown\n<div>later</div>"
+        assertFalse(WizHtmlMarkdownConverter.looksLikeWizMarkdownShell(later))
+        assertEquals(later, WizHtmlMarkdownConverter.normalizeMarkdownSource(later))
+        val preview = WizHtmlMarkdownConverter.renderMarkdownToPreviewHtml(shell, isDark = false)
+        assertTrue(preview.contains("<h1"))
+        assertFalse(preview.contains("<div>"))
+        assertEquals(
+            "# case fail 跟踪\n台账\n\n- 还红",
+            WizHtmlMarkdownConverter.markdownBodyForEditor(true, shell, null)
+        )
+    }
+
+    @Test
     fun generatesStandardImageFileNameAndConflictCopyTitle() {
         val name = WizHtmlMarkdownConverter.generateStandardImageFileName(
             mimeOrExt = "image/jpeg",

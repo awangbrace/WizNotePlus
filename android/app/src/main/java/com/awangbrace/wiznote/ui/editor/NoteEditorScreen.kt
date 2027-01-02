@@ -173,15 +173,24 @@ fun NoteEditorScreen(
     var title by remember(editorKey) { mutableStateOf(note?.title.orEmpty()) }
     var category by remember(editorKey) { mutableStateOf(note?.category ?: "/My Notes/") }
     var bodyField by remember(editorKey) {
-        val initText = if (note?.isMarkdown == true) note.markdownContent.orEmpty()
-        else note?.htmlContent.orEmpty()
-        mutableStateOf(TextFieldValue(initText))
+        mutableStateOf(
+            TextFieldValue(
+                WizHtmlMarkdownConverter.markdownBodyForEditor(
+                    note?.isMarkdown == true,
+                    note?.markdownContent,
+                    note?.htmlContent
+                )
+            )
+        )
     }
     var savedTitle by remember(editorKey) { mutableStateOf(note?.title.orEmpty()) }
     var savedBody by remember(editorKey) {
         mutableStateOf(
-            if (note?.isMarkdown == true) note.markdownContent.orEmpty()
-            else note?.htmlContent.orEmpty()
+            WizHtmlMarkdownConverter.markdownBodyForEditor(
+                note?.isMarkdown == true,
+                note?.markdownContent,
+                note?.htmlContent
+            )
         )
     }
 
@@ -261,11 +270,11 @@ fun NoteEditorScreen(
     // Sync local editor buffer when full note finishes downloading
     LaunchedEffect(note?.htmlContent, note?.markdownContent) {
         if (note != null && !isDirty) {
-            val loadedBody = if (note.isMarkdown) {
-                note.markdownContent ?: WizHtmlMarkdownConverter.extractMarkdownFromWizHtml(note.htmlContent.orEmpty())
-            } else {
-                note.htmlContent.orEmpty()
-            }
+            val loadedBody = WizHtmlMarkdownConverter.markdownBodyForEditor(
+                note.isMarkdown,
+                note.markdownContent,
+                note.htmlContent
+            )
             title = note.title
             category = note.category
             savedTitle = note.title

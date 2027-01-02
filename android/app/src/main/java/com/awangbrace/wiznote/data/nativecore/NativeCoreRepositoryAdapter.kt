@@ -599,18 +599,24 @@ class NativeCoreRepositoryAdapter(
             val isMd = rec.format.equals("md", ignoreCase = true) ||
                 WizHtmlMarkdownConverter.isMarkdownTitle(rec.title)
             val hasBody = rec.body.isNotEmpty()
+            val normalizedMd = if (isMd && hasBody) {
+                WizHtmlMarkdownConverter.normalizeMarkdownSource(rec.body)
+            } else {
+                null
+            }
             val mdContent = when {
-                isMd && hasBody -> rec.body
-                isMd -> existing?.markdownContent
+                normalizedMd != null -> normalizedMd
+                isMd -> existing?.markdownContent?.let(WizHtmlMarkdownConverter::normalizeMarkdownSource)
                 else -> null
             }
             val htmlContent = when {
                 !isMd && hasBody -> rec.body
-                isMd && hasBody -> WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(rec.title, rec.body)
+                normalizedMd != null -> WizHtmlMarkdownConverter.wrapMarkdownAsWizHtml(rec.title, normalizedMd)
                 else -> existing?.htmlContent
             }
-            val abstractText = if (hasBody) {
-                rec.body.replace(Regex("[#>*`\\-\\n\\r]+"), " ").trim().take(120)
+            val abstractSource = normalizedMd ?: if (hasBody) rec.body else ""
+            val abstractText = if (abstractSource.isNotEmpty()) {
+                abstractSource.replace(Regex("[#>*`\\-\\n\\r]+"), " ").trim().take(120)
             } else {
                 existing?.abstractText.orEmpty()
             }

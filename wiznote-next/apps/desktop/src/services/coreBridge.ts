@@ -1,3 +1,5 @@
+import { extractWizMarkdownIfHtml } from "../markdown/renderer";
+
 export type KbKind = "personal" | "group";
 export type NoteFormat = "md" | "html_legacy";
 
@@ -185,7 +187,7 @@ function toNoteItem(raw: RawNoteRecord): NoteItem {
     folder_path: raw.folder_path,
     title: raw.title,
     format: raw.format,
-    body: raw.body,
+    body: raw.format === "md" ? extractWizMarkdownIfHtml(raw.body) : raw.body,
     updated_at: formatEpoch(raw.updated_at),
     last_opened_at: raw.last_opened_at ? formatEpoch(raw.last_opened_at) : undefined,
     tag_ids: raw.tag_ids ?? [],

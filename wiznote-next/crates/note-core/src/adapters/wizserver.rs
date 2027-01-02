@@ -234,7 +234,8 @@ impl WizServerAdapter {
     }
 
     /// Returns true when a Markdown note body is wrapped in a WizNote HTML document shell
-    /// (`<!doctype html>`, `<html`, `<body`, or a `<pre>...</pre>` wrapper).
+    /// (`<!doctype html>`, `<html`, `<body`, a `<pre>...</pre>` wrapper, or the classic
+    /// per-line `<div>`/`<p>` shell with no outer document).
     pub fn looks_like_wiz_html(raw: &str) -> bool {
         let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
         let lower = trimmed.to_ascii_lowercase();
@@ -247,6 +248,26 @@ impl WizServerAdapter {
                     Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
                 )
                 && lower.contains("</pre>"))
+            || Self::looks_like_block_shell(trimmed)
+    }
+
+    /// True when the text itself is a Wiz line shell (`<div>line</div><div><br></div>...`)
+    /// rather than Markdown that merely mentions a tag later.
+    fn looks_like_block_shell(raw: &str) -> bool {
+        let trimmed = raw.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        let name_len = if lower.starts_with("<div") {
+            4
+        } else if lower.starts_with("<p") {
+            2
+        } else {
+            return false;
+        };
+        let boundary_ok = matches!(
+            lower.as_bytes().get(name_len).copied(),
+            Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+        );
+        boundary_ok && (lower.contains("</div>") || lower.contains("</p>"))
     }
 
     /// Unwraps WizNote HTML wrappers around Markdown notes into clean Markdown text,
@@ -283,8 +304,12 @@ impl WizServerAdapter {
                 if let Some(close_rel) = trimmed_lower[gt + 1..].rfind("</pre>") {
                     let close_abs = gt + 1 + close_rel;
                     if trimmed[close_abs + 6..].trim().is_empty() {
-                        let inner = &trimmed[gt + 1..close_abs];
-                        return Self::unescape_html_entities(inner).replace("\r\n", "\n");
+                        let inner = Self::unescape_html_entities(&trimmed[gt + 1..close_abs])
+                            .replace("\r\n", "\n");
+                        if !Self::looks_like_block_shell(&inner) {
+                            return inner;
+                        }
+                        content = inner;
                     }
                 }
             }

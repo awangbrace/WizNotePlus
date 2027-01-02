@@ -680,6 +680,19 @@ fn wizserver_unwrap_md_html_handles_div_shell_and_numeric_entities() {
     assert_eq!(md, "# 整理目标\n\n- item & {A} 'ok' <tag>");
     assert!(WizServerAdapter::looks_like_wiz_html(html));
     assert!(!WizServerAdapter::looks_like_wiz_html("# Plain Markdown\n<prefix>"));
+
+    let fragment = "<div># case fail 跟踪</div><div>台账</div><div><br></div><div>- 还红</div>";
+    assert!(WizServerAdapter::looks_like_wiz_html(fragment));
+    assert_eq!(
+        WizServerAdapter::unwrap_md_html(fragment),
+        "# case fail 跟踪\n台账\n\n- 还红"
+    );
+    let markdown_with_later_div = "# Plain Markdown\n<div>later</div>";
+    assert!(!WizServerAdapter::looks_like_wiz_html(markdown_with_later_div));
+    assert_eq!(
+        WizServerAdapter::unwrap_md_html(markdown_with_later_div),
+        markdown_with_later_div
+    );
 }
 
 

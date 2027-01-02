@@ -197,11 +197,13 @@ function decodeHtmlEntities(input: string): string {
 export function extractWizMarkdownIfHtml(raw: string): string {
   const trimmed = raw.replace(/^\uFEFF/, "").trimStart();
   const lower = trimmed.toLowerCase();
+  const blockShell = /^<(div|p)(\s|>|\/)/i.test(trimmed) && /<\/(div|p)>/i.test(lower);
   const looksHtml =
     lower.startsWith("<!doctype html") ||
     lower.startsWith("<html") ||
     lower.includes("<body") ||
-    (/^<pre[\s>]/i.test(trimmed) && lower.includes("</pre>"));
+    (/^<pre[\s>]/i.test(trimmed) && lower.includes("</pre>")) ||
+    blockShell;
   if (!looksHtml) return raw;
 
   const bodyMatch = /<body\b[^>]*>([\s\S]*?)(?:<\/body>|$)/i.exec(trimmed);
@@ -213,7 +215,11 @@ export function extractWizMarkdownIfHtml(raw: string): string {
 
   const preMatch = /^\s*<pre\b[^>]*>([\s\S]*?)<\/pre>\s*$/i.exec(content);
   if (preMatch) {
-    return decodeHtmlEntities(preMatch[1]).replace(/\r\n/g, "\n");
+    const inner = decodeHtmlEntities(preMatch[1]).replace(/\r\n/g, "\n");
+    const innerTrim = inner.trimStart();
+    const innerShell = /^<(div|p)(\s|>|\/)/i.test(innerTrim) && /<\/(div|p)>/i.test(inner);
+    if (!innerShell) return inner;
+    content = inner;
   }
 
   if (/<(div|p)[\s>]/i.test(content)) {

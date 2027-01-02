@@ -223,6 +223,52 @@ object WizHtmlMarkdownConverter {
     }
 
     /**
+     * True when [raw] is a WizNote Markdown shell (full HTML document, `<pre>` wrapper,
+     * or the classic per-line `<div>`/`<p>` body with no outer document).
+     * Markdown that only mentions a tag later, such as `# Title\n<div>later</div>`, is not a shell.
+     */
+    fun looksLikeWizMarkdownShell(raw: String): Boolean {
+        val trimmed = raw.trimStart('\uFEFF').trimStart()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase(Locale.US)
+        if (lower.startsWith("<!doctype html") || lower.startsWith("<html") || lower.contains("<body")) {
+            return true
+        }
+        if (lower.startsWith("<pre") && isTagBoundary(lower, 4) && lower.contains("</pre>")) {
+            return true
+        }
+        return looksLikeBlockShell(trimmed)
+    }
+
+    fun normalizeMarkdownSource(raw: String): String {
+        if (!looksLikeWizMarkdownShell(raw)) return raw
+        val extracted = extractMarkdownFromWizHtml(raw)
+        return extracted.ifBlank { raw }
+    }
+
+    fun markdownBodyForEditor(isMarkdown: Boolean, markdown: String?, html: String?): String {
+        if (!isMarkdown) return html.orEmpty()
+        val raw = markdown?.takeIf { it.isNotEmpty() } ?: html.orEmpty()
+        return normalizeMarkdownSource(raw)
+    }
+
+    private fun looksLikeBlockShell(raw: String): Boolean {
+        val lower = raw.trimStart().lowercase(Locale.US)
+        val nameLen = when {
+            lower.startsWith("<div") -> 4
+            lower.startsWith("<p") -> 2
+            else -> return false
+        }
+        if (!isTagBoundary(lower, nameLen)) return false
+        return lower.contains("</div>") || lower.contains("</p>")
+    }
+
+    private fun isTagBoundary(lower: String, index: Int): Boolean {
+        val ch = lower.getOrNull(index) ?: return false
+        return ch == '>' || ch == '/' || ch.isWhitespace()
+    }
+
+    /**
      * Extracts clean Markdown text from a WizNote HTML document.
      */
     fun extractMarkdownFromWizHtml(html: String): String {
@@ -236,7 +282,11 @@ object WizHtmlMarkdownConverter {
         val trimmed = content.trim()
         val preMatch = SINGLE_PRE_REGEX.find(trimmed)
         if (preMatch != null) {
-            return unescapeHtml(preMatch.groupValues[1]).replace("\r\n", "\n")
+            val inner = unescapeHtml(preMatch.groupValues[1]).replace("\r\n", "\n")
+            if (!looksLikeBlockShell(inner)) {
+                return inner
+            }
+            content = inner
         }
 
         if (BLOCK_TAG_PRESENT_REGEX.containsMatchIn(content)) {
@@ -288,7 +338,8 @@ object WizHtmlMarkdownConverter {
         isDark: Boolean,
         fontSizePx: Int = 16
     ): String {
-        val lines = markdown.replace("\r\n", "\n").split("\n")
+        val source = normalizeMarkdownSource(markdown)
+        val lines = source.replace("\r\n", "\n").split("\n")
         val out = StringBuilder()
         var inCodeBlock = false
         var codeLang = ""
@@ -334,7 +385,7 @@ object WizHtmlMarkdownConverter {
             inCodeBlock = false
         }
 
-        val (fmEntries, bodyStartLine) = parseFrontmatter(markdown)
+        val (fmEntries, bodyStartLine) = parseFrontmatter(source)
         if (bodyStartLine > 0) {
             out.append("<details class=\"frontmatter-card\"><summary>文档属性 (")
                 .append(fmEntries.size)
