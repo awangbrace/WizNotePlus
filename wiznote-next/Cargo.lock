@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "note-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "note-core-jni"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "jni",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "session-secret"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "keyring",
 ]
@@ -5030,7 +5030,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wiznote-next-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "note-core",
  "serde",

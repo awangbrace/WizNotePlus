@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
 仓库唯一版本真源为根目录 [`VERSION`](VERSION)，发布标签格式为 `v<MAJOR>.<MINOR>.<PATCH>`（预发布为 `v<MAJOR>.<MINOR>.<PATCH>-<label>.<N>`）。
 
+## [2.14.2] - 2027-01-02
+
+### Fixed
+- **修复 WizServer 共享外链生成 404 错误**（同步发布 `WizNote Next PC next-v0.1.2`）：
+  - `WizServerAdapter::create_share_link` 与 `revoke_share_link` 改为通过 `GET /?p=wiz&c=endpoints` 自动探测 `share_server`（默认 `{server_base}/share`，保留 HTTPS 反向代理源站），调用 WizNote 官方接口 `POST {share_server}/api/shares`（兼容 `return_code = 3373` 复用已有外链）、`PUT {share_server}/api/shares/{shareId}`（写入访问密码与有效天数）和 `DELETE {share_server}/api/shares/{shareId}`，仅在服务端返回 404/405 时回退 `/ks/share/*`。
+
 ## [2.14.1] - 2027-01-02
 
 ### Fixed
